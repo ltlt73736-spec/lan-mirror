@@ -4,6 +4,7 @@ import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
@@ -25,39 +26,44 @@ class WebSocketServer(
     private val onControl: (ByteArray) -> Unit,
     private val infoProvider: () -> String,
     /** 有新客户端接入时回调：调用方借此让编码器立刻产一个 IDR */
-    private val onClient: () -> Unit = {}
+    private val onClient: () -> Unit = {},
+    /** 状态变化回调（只在变化时调用，不做轮询） */
+    private val onState: (String) -> Unit = {}
 ) {
 
     companion object {
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        /**
+         * 握手超时。没有它，一个半开连接（手机被冻结、Wi-Fi 断了但没收到 FIN）
+         * 就能把一个连接线程永久卡在 read 上；桌面端每 700ms 重试一次，
+         * 几十秒就能堆出几十个僵尸线程，最后连 accept 都排不上队。
+         */
+        private const val HANDSHAKE_TIMEOUT_MS = 5000
+
+        /** 视频连接的保活间隔：手机端主动发 ping */
+        private const val KEEPALIVE_MS = 2000L
     }
 
+    @Volatile
     private var server: ServerSocket? = null
 
     @Volatile
     private var running = false
 
+    /** 最近一次绑定失败的原因；null 表示没失败过 */
+    @Volatile
+    var listenError: String? = null
+        private set
+
+    val isListening: Boolean
+        get() = server?.let { it.isBound && !it.isClosed } == true
+
     fun start() {
+        if (running) return
         running = true
-        Thread({
-            try {
-                val ss = ServerSocket(port)
-                ss.reuseAddress = true
-                server = ss
-                while (running) {
-                    val socket = try {
-                        ss.accept()
-                    } catch (e: Exception) {
-                        break
-                    }
-                    Thread({ handle(socket) }, "ws-conn").apply {
-                        isDaemon = true
-                        start()
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }, "ws-accept").apply {
+        listenError = null
+        Thread({ acceptLoop() }, "ws-accept").apply {
             isDaemon = true
             start()
         }
@@ -67,13 +73,58 @@ class WebSocketServer(
         running = false
         runCatching { server?.close() }
         server = null
-        broadcaster.closeAll()
+        // 这里刻意不调 broadcaster.closeAll()：看门狗重建监听时会把
+        // 已经连着的视频客户端一起踢掉，那正是我们要避免的掉线。
+        // 会话级的清理由 MirrorService.onDestroy() 统一做。
+    }
+
+    private fun acceptLoop() {
+        // 同 RawVideoServer：必须用未绑定构造器，先 set 再 bind，
+        // 否则 reuseAddress 形同虚设，重启服务时经常 BindException
+        val ss = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(port), 4)
+            }
+        } catch (e: Exception) {
+            listenError = "${e.javaClass.simpleName}: ${e.message}"
+            onState("✗ 控制端口 $port 绑定失败：$listenError")
+            running = false
+            return
+        }
+
+        server = ss
+        onState("✓ 控制端口 $port 已监听")
+
+        try {
+            while (running) {
+                val socket = try {
+                    ss.accept()
+                } catch (e: Exception) {
+                    if (running) {
+                        onState("✗ 控制端口 accept 退出：${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    break
+                }
+                Thread({ handle(socket) }, "ws-conn").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        } finally {
+            runCatching { ss.close() }
+            if (server === ss) server = null
+            if (running) onState("✗ 控制端口 $port 意外停止（accept 循环退出）")
+        }
     }
 
     private fun handle(socket: Socket) {
         try {
             socket.tcpNoDelay = true
             socket.sendBufferSize = 1 shl 20
+            // 只卡握手阶段：客户端连上后必须在 5 秒内把 HTTP 请求发完，
+            // 否则视为半开连接直接丢弃，免得线程被永久占住
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
 
@@ -95,6 +146,9 @@ class WebSocketServer(
             output.write(resp.toByteArray(Charsets.US_ASCII))
             output.flush()
 
+            // 握手完成，恢复成阻塞读：视频/控制连接是长连接，靠对端关闭来退出
+            socket.soTimeout = 0
+
             when (path) {
                 "/info" -> {
                     writeText(output, infoProvider())
@@ -105,20 +159,25 @@ class WebSocketServer(
                 else -> runCatching { socket.close() }
             }
         } catch (_: Exception) {
-            // 客户端断开是常态，不打日志刷屏
+            // 客户端断开、握手超时都是常态，不打日志刷屏
         } finally {
             runCatching { socket.close() }
         }
     }
 
     private fun serveVideo(socket: Socket, input: InputStream) {
+        val peer = peerOf(socket)
         val sink = WebSocketSink(socket)
         sink.start()
+        // 静止画面下编码器不出帧，这条连接会长时间没有字节。
+        // 每 2 秒一个 ping 把「空闲」这件事消除掉，同时给桌面端一个存活信号。
+        sink.startKeepalive(KEEPALIVE_MS)
         // register 内部会先补一份 config 帧，否则新客户端解不出画面
         broadcaster.register(sink)
         // 再要一个 IDR：客户端多半是在流的中间接进来的，
         // 手上全是 P 帧、没有参考帧，不主动要关键帧就可能等很久都出不来画面
         onClient()
+        onState("视频客户端接入 $peer（共 ${broadcaster.clientCount()} 路）")
         try {
             while (running) {
                 if (input.read() < 0) break
@@ -126,8 +185,20 @@ class WebSocketServer(
         } catch (_: Exception) {
         } finally {
             broadcaster.unregister(sink)
+            // 这条日志是判「谁先断」的关键：几帧就断 = 一接上就没通；
+            // 传了几百帧才断 = 后台被系统掐了网络或被冻结
+            onState(
+                "视频客户端断开 $peer：存活 ${sink.aliveSeconds} 秒 / " +
+                    "发出 ${sink.sentFrames} 帧 / ${mb(sink.sentBytes)}"
+            )
         }
     }
+
+    private fun peerOf(socket: Socket): String =
+        runCatching { socket.inetAddress?.hostAddress ?: "?" }.getOrDefault("?")
+
+    private fun mb(bytes: Long): String =
+        String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
 
     private fun serveControl(input: InputStream) {
         while (running) {

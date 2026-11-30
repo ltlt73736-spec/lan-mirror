@@ -21,6 +21,8 @@ local.properties
 node_modules/
 
 # ---- 本机临时物，不属于项目内容 ----
+# 会话工具留下的项目元数据，不是源码
+.workbuddy/
 # 局域网分发页和 APK 副本（传 APK 用别的方式，仓库里不留）
 dist/
 # 配套的分发脚本，同上

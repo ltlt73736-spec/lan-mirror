@@ -2,15 +2,20 @@
 //!
 //! 视频线程：读帧 → 解码 → 把最新一帧塞进共享槽位（旧帧直接覆盖，天然不积压）
 //! 控制线程：从 channel 收事件 → 写回手机
+//!
+//! 目标地址放在 `Target` 里，运行期可以整体换掉（窗口里 Cmd+I 换设备）。
+//! 每条连接都记着自己建立时的 gen，每轮循环发现 gen 变了就主动退出，
+//! 外层循环自然重连到新地址——不需要重启进程。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use tungstenite::{connect, Message};
+use tungstenite::{client, Message, WebSocket};
 
 use crate::decode::{DecodedFrame, Decoder};
 use crate::protocol;
@@ -20,18 +25,121 @@ pub type LatestFrame = Arc<Mutex<Option<DecodedFrame>>>;
 /// 一句话状态，主线程拿去显示在窗口标题上。
 pub type Status = Arc<Mutex<String>>;
 
+/// 手机端端口（视频和控制都挂在 27184 上，用路径区分）
+const PORT: u16 = 27184;
+
+/// 建立 TCP 连接的上限
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 握手（发 GET、等 101）的上限。被冻结的手机会接受连接但永不回应
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 视频连接多久没收到任何字节就判定失效。
+/// 手机端每 2 秒发一个 WS ping，正常情况下不会超过 2 秒；给到 6 秒是留余量。
+const STALL: Duration = Duration::from_secs(6);
+
 fn set_status(status: &Status, text: impl Into<String>) {
     if let Ok(mut s) = status.lock() {
         *s = text.into();
     }
 }
 
+/// 当前要连的手机。gen 每次换地址自增，线程据此判断「我这条连接过期了」。
+pub struct Target {
+    host: Mutex<String>,
+    gen: AtomicU64,
+    /// 视频链路一断就自增，逼控制线程也重连
+    kick: AtomicU64,
+}
+
+impl Target {
+    pub fn new(host: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            host: Mutex::new(host.into()),
+            gen: AtomicU64::new(0),
+            kick: AtomicU64::new(0),
+        })
+    }
+
+    /// (地址, 当前代号)
+    pub fn current(&self) -> (String, u64) {
+        let host = self.host.lock().map(|s| s.clone()).unwrap_or_default();
+        (host, self.gen.load(Ordering::Relaxed))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.gen.load(Ordering::Relaxed)
+    }
+
+    /// 换地址，返回 false 表示地址没变、不用重连
+    pub fn set(&self, host: String) -> bool {
+        let Ok(mut cur) = self.host.lock() else {
+            return false;
+        };
+        if *cur == host {
+            return false;
+        }
+        *cur = host;
+        self.gen.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn kicked(&self) -> u64 {
+        self.kick.load(Ordering::Relaxed)
+    }
+
+    /// 视频断了就踢一下控制线程。
+    ///
+    /// 两条连接是各自独立的 TCP：手机 Wi-Fi 抖一下，视频那条先报错，
+    /// 控制那条往往还「看起来是通的」（send 成功其实只是写进内核缓冲区），
+    /// 于是能看画面却点不动手机。踢一下让它跟着重连，代价只有几十毫秒。
+    fn kick(&self) {
+        self.kick.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub fn video_url(host: &str) -> String {
-    format!("ws://{host}:27184/video")
+    format!("ws://{host}:{PORT}/video")
 }
 
 pub fn control_url(host: &str) -> String {
-    format!("ws://{host}:27184/control")
+    format!("ws://{host}:{PORT}/control")
+}
+
+/// 连上去并完成 WebSocket 握手，两个阶段都有超时。
+///
+/// 不能直接用 `tungstenite::connect(url)`：它内部是 `TcpStream::connect` 加一次
+/// **没有超时**的握手读。手机被系统冻结时，内核还会替它完成 TCP 三次握手
+/// （syn/ack 是内核回的，进程没被调度也照样建连），于是客户端卡在等 101 响应上
+/// 永远不返回——窗口停在最后一帧、线程不再重试，从外面看就是「彻底连不上，
+/// 必须重开客户端」。加上超时之后，失败变成每 0.7 秒重试一次，手机一解冻就自动回来。
+fn open_ws(url: &str, host: &str, read_timeout: Duration) -> Result<WebSocket<TcpStream>> {
+    let addrs: Vec<_> = (host, PORT)
+        .to_socket_addrs()
+        .map_err(|e| anyhow!("解析 {host}:{PORT} 失败: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("{host}:{PORT} 解析不出地址"));
+    }
+
+    let mut tcp = None;
+    let mut last: Option<anyhow::Error> = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = Some(anyhow!("{addr}: {e}")),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| last.unwrap_or_else(|| anyhow!("没有可用地址")))?;
+
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let (ws, _resp) = client(url, tcp).map_err(|e| anyhow!("握手失败: {e}"))?;
+    ws.get_ref().set_read_timeout(Some(read_timeout))?;
+    Ok(ws)
 }
 
 /// 视频线程：连上 → 收流解码 → 断了就重连，直到窗口关闭。
@@ -40,7 +148,7 @@ pub fn control_url(host: &str) -> String {
 /// 整个进程跟着静默退出，看起来就像客户端自己崩了。改成重连后，
 /// 手机端点一下「开始投屏」，窗口一秒内自己接上，不用重开客户端。
 pub fn spawn_video(
-    host: String,
+    target: Arc<Target>,
     latest: LatestFrame,
     stop: Arc<AtomicBool>,
     status: Status,
@@ -48,11 +156,21 @@ pub fn spawn_video(
     thread::spawn(move || {
         let mut last_msg = String::new();
         while !stop.load(Ordering::Relaxed) {
-            if let Err(e) = video_session(&host, &latest, &stop, &status) {
+            let (host, gen) = target.current();
+            // 还没定地址（正在扫局域网）：别拿空地址去连，也别刷错误
+            if host.is_empty() {
+                set_status(&status, "正在搜索局域网内的手机…");
+                thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            if let Err(e) = video_session(&host, gen, &target, &latest, &stop, &status) {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let msg = format!("{e:#}");
+                // 视频这条断了，控制那条多半也已经废了（send 只是写进内核缓冲区，
+                // 不会报错），不一起重连就会出现「能看画面却点不动」
+                target.kick();
                 // 手机没起服务时会每秒重试一次，同样的错误只打一遍日志
                 if msg != last_msg {
                     eprintln!("视频: {msg}");
@@ -76,28 +194,45 @@ pub fn spawn_video(
 
 fn video_session(
     host: &str,
+    gen: u64,
+    target: &Target,
     latest: &LatestFrame,
     stop: &Arc<AtomicBool>,
     status: &Status,
 ) -> Result<()> {
     let url = video_url(host);
-    let (mut ws, _) = connect(url.as_str()).map_err(|e| anyhow!("连不上 {url}: {e}"))?;
-
-    // 读超时是为了让 stop 标志能及时生效，否则关窗口后线程还挂在 read 上
-    if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_ref() {
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(300)));
-    }
+    // 连接和握手都带超时；收发阶段用 300ms 读超时，好让 stop 标志及时生效
+    let mut ws = open_ws(&url, host, Duration::from_millis(300))
+        .map_err(|e| anyhow!("连不上 {url}: {e}"))?;
 
     let mut decoder = Decoder::new()?;
     let mut decoded = Vec::with_capacity(4);
     let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut announced = false;
+    let mut last_rx = Instant::now();
 
     set_status(status, "已连接，等待画面…");
 
     while !stop.load(Ordering::Relaxed) {
+        // 换设备了：主动断开，让外层循环去连新地址。
+        // 读超时 300ms，所以最迟 0.3 秒就会走到这里。
+        if target.generation() != gen {
+            return Ok(());
+        }
+
+        // 手机端每 2 秒发一个 ping（静止画面时也一样），6 秒一个字节都没有
+        // 说明这条链路已经死了：可能是 Wi-Fi 掉了，也可能是进程被系统冻结。
+        // 主动断开重连，比卡在旧 socket 上干等强得多——重连成功会立刻要一帧 IDR。
+        if last_rx.elapsed() > STALL {
+            return Err(anyhow!(
+                "{} 秒没收到数据，已断开重连（手机端可能被系统冻结或网络断了）",
+                last_rx.elapsed().as_secs()
+            ));
+        }
+
         match ws.read() {
             Ok(Message::Binary(data)) => {
+                last_rx = Instant::now();
                 buf.clear();
                 buf.extend_from_slice(&data);
 
@@ -124,7 +259,8 @@ fn video_session(
                 }
             }
             Ok(Message::Close(_)) => return Ok(()),
-            Ok(_) => {}
+            // Ping / Pong / Text：链路上有字节就说明还活着
+            Ok(_) => last_rx = Instant::now(),
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
@@ -141,15 +277,28 @@ fn video_session(
 }
 
 pub fn spawn_control(
-    host: String,
+    target: Arc<Target>,
     rx: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut warned = false;
         while !stop.load(Ordering::Relaxed) {
-            match control_session(&host, &rx, &stop) {
-                Ok(()) => break,
+            let (host, gen) = target.current();
+            if host.is_empty() {
+                thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            match control_session(&host, gen, &target, &rx, &stop) {
+                Ok(()) => {
+                    // 正常收尾只有三种：窗口关了、换了设备、视频断了要一起重连。
+                    // 前两种已经在上面处理过，这里统一「不退出、重连一次」。
+                    // （旧实现在这里 break，换设备后控制线程就彻底死了，只能看不能点）
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
                 Err(e) => {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -165,18 +314,57 @@ pub fn spawn_control(
     })
 }
 
-fn control_session(host: &str, rx: &Receiver<Vec<u8>>, stop: &Arc<AtomicBool>) -> Result<()> {
+fn control_session(
+    host: &str,
+    gen: u64,
+    target: &Target,
+    rx: &Receiver<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
     let url = control_url(host);
-    let (mut ws, _) = connect(url.as_str()).map_err(|e| anyhow!("连不上 {url}: {e}"))?;
+    let mut ws = open_ws(&url, host, Duration::from_millis(100))
+        .map_err(|e| anyhow!("连不上 {url}: {e}"))?;
+
+    let kick0 = target.kicked();
+    let mut last_probe = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        if target.generation() != gen {
+            return Ok(());
+        }
+        // 视频那条断了说明网络抖过，这条也得重建，否则会「能看不能点」
+        if target.kicked() != kick0 {
+            return Ok(());
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(bytes) => {
                 ws.send(Message::binary(bytes))
                     .map_err(|e| anyhow!("发送失败: {e}"))?;
+                last_probe = Instant::now();
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+
+        // 空闲时每 2 秒做一次读探测。只靠 send 是发现不了断线的：
+        // 对端被冻结或换了网络时，数据只是写进内核缓冲区，永远不报错，
+        // 表现就是「画面正常但点手机没反应」。
+        if last_probe.elapsed() >= Duration::from_secs(2) {
+            last_probe = Instant::now();
+            match ws.read() {
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(tungstenite::Error::ConnectionClosed) => {
+                    return Err(anyhow!("连接已被手机端关闭"))
+                }
+                Err(e) => return Err(anyhow!("{e}")),
+            }
         }
     }
 

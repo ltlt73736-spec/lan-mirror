@@ -19,7 +19,29 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
 
     private val queue = ArrayBlockingQueue<ByteArray>(3)
 
+    /**
+     * 发送线程和保活线程共用同一个 OutputStream。
+     * 两帧交错写入会让客户端解析错位（一帧里的半截被 ping 插进来），
+     * 所以下笔之前必须先拿这把锁。
+     */
+    private val writeLock = Any()
+
     private var thread: Thread? = null
+    private var kaThread: Thread? = null
+
+    /** 已经写出去的帧数 / 字节数。断开时写进事件日志，能区分「一上来就不通」和「传着传着断」 */
+    @Volatile
+    var sentFrames = 0L
+        private set
+
+    @Volatile
+    var sentBytes = 0L
+        private set
+
+    val aliveSeconds: Long
+        get() = (System.currentTimeMillis() - startedAt) / 1000
+
+    private val startedAt = System.currentTimeMillis()
 
     protected val out: OutputStream = socket.getOutputStream()
 
@@ -32,6 +54,11 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
 
     protected abstract fun writeOneFrame(data: ByteArray)
 
+    protected open val supportsKeepalive: Boolean
+        get() = false
+
+    protected open fun writeKeepalive() {}
+
     /** data 已经是带 5 字节头的完整帧 */
     override fun onFrame(flag: Int, payload: ByteArray, off: Int, len: Int) {
         if (closed) return
@@ -39,6 +66,37 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
         if (!queue.offer(data)) {
             queue.poll()
             queue.offer(data)
+        }
+    }
+
+    /**
+     * 每 intervalMs 发一个保活包。
+     *
+     * 为什么需要：H.264 只在画面**有变化**时才出帧。切到后台后手机屏幕静止，
+     * 这条 TCP 上一个字节都不走，几十秒后 Wi-Fi 省电模式 / 路由器会话表 /
+     * 厂商的后台网络策略都可能把「空闲连接」回收掉——从外面看就是「用着用着掉线」。
+     * 桌面端也靠这个心跳判断链路是不是还活着（6 秒收不到任何字节就主动重连）。
+     */
+    fun startKeepalive(intervalMs: Long) {
+        if (!supportsKeepalive || kaThread != null) return
+        kaThread = Thread({
+            while (!closed) {
+                try {
+                    Thread.sleep(intervalMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (closed) break
+                try {
+                    synchronized(writeLock) { writeKeepalive() }
+                } catch (_: Exception) {
+                    close()
+                    break
+                }
+            }
+        }, "sink-$tag-ka").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -51,7 +109,9 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
             } ?: continue
 
             try {
-                writeOneFrame(data)
+                synchronized(writeLock) { writeOneFrame(data) }
+                sentFrames++
+                sentBytes += data.size.toLong()
             } catch (e: Exception) {
                 close()
                 break
@@ -64,6 +124,7 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
         closed = true
         runCatching { socket.close() }
         thread?.interrupt()
+        kaThread?.interrupt()
     }
 }
 
@@ -81,6 +142,19 @@ class RawSink(socket: Socket) : QueuedSink(socket, "raw") {
  * 这样客户端解析逻辑可以复用。
  */
 class WebSocketSink(socket: Socket) : QueuedSink(socket, "ws") {
+
+    override val supportsKeepalive: Boolean
+        get() = true
+
+    /**
+     * 两字节的 WS ping（FIN|opcode=0x9，长度 0）。
+     * 客户端协议栈会自动回 pong，应用层（不管是我们自己的 Rust 还是网页）看不到它，
+     * 唯一的作用就是让这条连接上一直有零星字节在走，不被当成空闲连接回收。
+     */
+    override fun writeKeepalive() {
+        out.write(byteArrayOf(0x89.toByte(), 0x00))
+        out.flush()
+    }
 
     override fun writeOneFrame(data: ByteArray) {
         val n = data.size

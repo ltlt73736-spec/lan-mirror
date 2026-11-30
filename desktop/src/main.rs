@@ -6,9 +6,11 @@
 //!   控制线程 从 channel 收事件 → 写回 /control
 //!
 //! 窗口可以「钉」在最前面（Cmd+P），并支持无边框（Cmd+B）；
-//! 无边框时用 Cmd + 左键拖拽移动窗口，位置和状态会记在本地，下次启动还原。
+//! 无边框时右上角带 ×/—/钉住 三颗按钮（带边框时系统红绿灯就够了），
+//! 用 Cmd + 左键拖拽移动窗口，位置和状态会记在本地，下次启动还原。
 
 mod decode;
+mod discover;
 mod net;
 mod protocol;
 mod ui;
@@ -36,12 +38,32 @@ const MOD_CMD: Mod = Mod::LGUIMOD.union(Mod::RGUIMOD).union(Mod::LCTRLMOD).union
 
 fn main() -> Result<()> {
     let opts = parse_options();
-    let host = opts
-        .host
-        .trim()
-        .trim_start_matches("ws://")
-        .trim_end_matches('/')
-        .to_string();
+
+    // 有命令行参数就用它；否则用上次连过的地址。
+    // 两个都没有就留空——窗口起来之后自己扫局域网，找到谁连谁。
+    // 「手机换了 IP」这件事靠扫描解决，不靠用户记地址。
+    let host = match opts.host {
+        Some(h) => normalize_host(&h),
+        None => load_last_host().unwrap_or_default(),
+    };
+    if !host.is_empty() {
+        save_last_host(&host);
+    }
+
+    // 只想看看「手机在哪」的时候用：扫一遍打印出来就退出，不开窗、不初始化 SDL
+    if opts.scan {
+        let started = Instant::now();
+        let devices = discover::scan(&host);
+        println!(
+            "扫描 {:.1}s，找到 {} 台：",
+            started.elapsed().as_secs_f32(),
+            devices.len()
+        );
+        for d in &devices {
+            println!("  {}", d.label());
+        }
+        return Ok(());
+    }
 
     decode::init()?;
 
@@ -92,14 +114,12 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let status: net::Status = Arc::new(Mutex::new("连接中…".to_string()));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    // 目标地址共享给两条线程，Cmd+I 换设备时改这里就够了
+    let target = net::Target::new(host.clone());
 
-    let video_thread = net::spawn_video(
-        host.clone(),
-        latest.clone(),
-        stop.clone(),
-        status.clone(),
-    );
-    let control_thread = net::spawn_control(host.clone(), rx, stop.clone());
+    let video_thread =
+        net::spawn_video(target.clone(), latest.clone(), stop.clone(), status.clone());
+    let control_thread = net::spawn_control(target.clone(), rx, stop.clone());
 
     let mut pump = sdl.event_pump().map_err(|e| anyhow!(e))?;
 
@@ -114,17 +134,84 @@ fn main() -> Result<()> {
     let mut win_drag: Option<(i32, i32, i32, i32)> = None;
     // 当前按住的修饰键（鼠标事件里拿不到，从键盘事件同步）
     let mut mod_state = Mod::empty();
-    // 鼠标是否停在右上角的钉住开关上
-    let mut hover_pin = false;
+    // 鼠标压在哪一颗按钮上（None = 不在按钮上），只存枚举，画的时候不用再算
+    let mut hot = ui::Hot::None;
 
     let mut frame_count = 0u32;
     let mut fps_mark = Instant::now();
     let mut running = true;
 
-    println!("目标 {host}");
-    println!("右上角开关 = 钉住/取消；Cmd+P 同效，Cmd+B 切有框无框，Cmd+左键拖窗，Cmd+Q 退出");
+    // ---- 局域网自动发现 ----
+    // 手机 IP 会变（换 WiFi、路由器重新分配），所以不做「问一次就记住」，
+    // 而是没画面就自己扫一遍：只扫到一台就直接切过去，扫到多台才弹选择框。
+    let (disc_tx, disc_rx) = mpsc::channel::<Vec<discover::Device>>();
+    let mut scanning = false;
+    let mut scan_round = 0u32;
+    let mut last_scan_at: Option<Instant> = None;
+    // 自动弹框每次启动只用一次，否则手机没开投屏时会一直被弹
+    let mut auto_prompt_used = false;
+    // Cmd+I：下次扫描结果一定要弹选择框（哪怕只扫到一台）
+    let mut force_pick = false;
+    let mut last_frame_at = Instant::now();
+
+    if host.is_empty() {
+        println!("没指定地址，先扫局域网找手机…");
+    } else {
+        println!("目标 {host}");
+    }
+
+    println!("右上角：无边框时 × 退出、— 最小化、开关 = 钉住/取消；Cmd+P 钉住，Cmd+B 有框无框，Cmd+I 换设备，Cmd+左键拖窗");
 
     while running {
+        // 扫描结果回来：决定连哪台
+        if let Ok(devices) = disc_rx.try_recv() {
+            scanning = false;
+            let (cur, _) = target.current();
+            let allow_dialog = force_pick || (vid_w == 0 && !auto_prompt_used);
+            let new_host = if devices.is_empty() {
+                // 一台都没扫到：给一次手填的机会（Cmd+I 时不受「只弹一次」限制）
+                if allow_dialog {
+                    auto_prompt_used = true;
+                    let def = if cur.is_empty() { "192.168.1." } else { cur.as_str() };
+                    ask_host(
+                        def,
+                        "局域网里没扫到手机。可以手动填手机 IP（手机 App 首页会显示 192.168.1.23:27184 这种）：",
+                    )
+                } else {
+                    None
+                }
+            } else if devices.len() == 1 && !force_pick {
+                let d = &devices[0];
+                if d.ip == cur {
+                    None
+                } else {
+                    println!("自动找到 {}", d.label());
+                    Some(d.ip.clone())
+                }
+            } else if allow_dialog {
+                auto_prompt_used = true;
+                pick_device(&devices, &cur)
+            } else {
+                None
+            };
+            force_pick = false;
+
+            if let Some(new) = new_host {
+                if target.set(new.clone()) {
+                    save_last_host(&new);
+                    if let Ok(mut slot) = latest.lock() {
+                        *slot = None;
+                    }
+                    // 换了设备，分辨率和比例都可能不同
+                    texture = None;
+                    vid_w = 0;
+                    vid_h = 0;
+                    window_sized = false;
+                    println!("切换到 {new}");
+                }
+            }
+        }
+
         for event in pump.poll_iter() {
             match event {
                 Event::Quit { .. } => running = false,
@@ -145,6 +232,11 @@ fn main() -> Result<()> {
                         let cmd = keymod & MOD_CMD;
                         if key == Keycode::Q && !cmd.is_empty() {
                             running = false;
+                        } else if key == Keycode::W && !cmd.is_empty() {
+                            // 和点右上角的 × 一样
+                            running = false;
+                        } else if key == Keycode::M && !cmd.is_empty() {
+                            canvas.window_mut().minimize();
                         } else if key == Keycode::P && !cmd.is_empty() {
                             // 「钉在桌面」= 窗口提到 NSFloatingWindowLevel，压在其他窗口上面
                             pinned = !pinned;
@@ -154,6 +246,13 @@ fn main() -> Result<()> {
                             frameless = !frameless;
                             canvas.window_mut().set_bordered(!frameless);
                             persist(&canvas, pinned, frameless);
+                        } else if key == Keycode::I && !cmd.is_empty() {
+                            // 换设备：重新扫一遍局域网，扫到几台列几台，一台都没有再手填
+                            force_pick = true;
+                            last_scan_at = None;
+                            if let Ok(mut s) = status.lock() {
+                                *s = "重新搜索设备…".to_string();
+                            }
                         } else if key == Keycode::Home {
                             let _ = tx.send(protocol::simple_event(protocol::TYPE_HOME));
                         } else if key == Keycode::Tab && !cmd.is_empty() {
@@ -177,14 +276,23 @@ fn main() -> Result<()> {
                 Event::MouseButtonDown {
                     mouse_btn, x, y, ..
                 } => {
-                    let pin_btn = ui::pin_button(&canvas);
+                    let bar = ui::Bar::new(&canvas, frameless);
+                    let on_button = bar.hot(x, y);
                     // 无边框窗口没有标题栏，唯一的挪窗手段就是 Cmd + 左键拖
                     let gui = mod_state & (Mod::LGUIMOD | Mod::RGUIMOD);
-                    if mouse_btn == MouseButton::Left && ui::hit(pin_btn, x, y) {
-                        // 点开关：只切置顶，不要把这一下当成手机上的点击
-                        pinned = !pinned;
-                        canvas.window_mut().set_always_on_top(pinned);
-                        persist(&canvas, pinned, frameless);
+                    if mouse_btn == MouseButton::Left && on_button != ui::Hot::None {
+                        // 点按钮：只做按钮的事，不要把这一下当成手机上的点击
+                        match on_button {
+                            ui::Hot::Pin => {
+                                pinned = !pinned;
+                                canvas.window_mut().set_always_on_top(pinned);
+                                persist(&canvas, pinned, frameless);
+                            }
+                            ui::Hot::Min => canvas.window_mut().minimize(),
+                            // 和 Cmd+Q 等价：循环退出后会把窗口位置写回配置
+                            ui::Hot::Close => running = false,
+                            ui::Hot::None => {}
+                        }
                     } else if mouse_btn == MouseButton::Left && !gui.is_empty() {
                         let (wx, wy) = canvas.window().position();
                         win_drag = Some((x, y, wx, wy));
@@ -221,7 +329,7 @@ fn main() -> Result<()> {
 
                 Event::MouseMotion { x, y, .. } => {
                     last_mouse = (x, y);
-                    hover_pin = ui::hit(ui::pin_button(&canvas), x, y);
+                    hot = ui::Bar::new(&canvas, frameless).hot(x, y);
                     if let Some((mx0, my0, wx0, wy0)) = win_drag {
                         canvas.window_mut().set_position(
                             WindowPos::Positioned(wx0 + (x - mx0)),
@@ -248,7 +356,7 @@ fn main() -> Result<()> {
                     win_event: WindowEvent::Leave,
                     ..
                 } => {
-                    hover_pin = false;
+                    hot = ui::Hot::None;
                     if dragging {
                         dragging = false;
                         let (nx, ny) = current_viewport(&canvas, vid_w, vid_h)
@@ -325,31 +433,62 @@ fn main() -> Result<()> {
             }
         }
 
-        // 右上角的钉住开关画在视频之上，随时可点
-        let pin_btn = ui::pin_button(&canvas);
-        ui::draw_pin_button(&mut canvas, pin_btn, pinned, hover_pin);
+        // 右上角的一排控件画在视频之上，随时可点
+        let bar = ui::Bar::new(&canvas, frameless);
+        bar.draw(&mut canvas, pinned, hot);
 
         canvas.present();
 
         if got_frame {
             frame_count += 1;
+            last_frame_at = Instant::now();
         }
 
         let elapsed = fps_mark.elapsed();
         if elapsed >= Duration::from_secs(1) {
             let fps = frame_count as f32 / elapsed.as_secs_f32();
             let pin_tag = if pinned { " · 已钉住" } else { "" };
+            let (cur_host, _) = target.current();
+            let s = status.lock().map(|g| g.clone()).unwrap_or_default();
             let title = if vid_w > 0 {
-                format!("lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{pin_tag} · {host}")
+                // 有画面时也要把「断流/重连」写出来：fps 归零时窗口还停在最后一帧，
+                // 不标出来根本分不清是程序卡死还是手机那边断了
+                if fps < 0.5 {
+                    format!("lan-mirror · {vid_w}×{vid_h} · 无信号（{s}）{pin_tag} · {cur_host}")
+                } else {
+                    format!("lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{pin_tag} · {cur_host}")
+                }
             } else {
                 // 没有画面时把视频线程的状态摆在标题上：
                 // 「连不上」和「收到了 SPS/PPS 但解不出」是两类完全不同的问题
-                let s = status.lock().map(|g| g.clone()).unwrap_or_default();
-                format!("lan-mirror · {s}{pin_tag} · {host}")
+                format!("lan-mirror · {s}{pin_tag} · {cur_host} · Cmd+I 换设备")
             };
             let _ = canvas.window_mut().set_title(&title);
             frame_count = 0;
             fps_mark = Instant::now();
+        }
+
+        // ---- 什么时候扫一遍局域网 ----
+        // 没地址、或者连续 3 秒没画面就扫；前三次 8 秒一轮，之后放缓到 30 秒，
+        // 免得手机一直没开投屏时还在持续空扫。
+        let now = Instant::now();
+        let silent = now.duration_since(last_frame_at);
+        let cooldown = if scan_round < 3 {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(30)
+        };
+        let cool = last_scan_at.map_or(true, |t| now.duration_since(t) >= cooldown);
+        let no_host = target.current().0.is_empty();
+        if !scanning && cool && (no_host || silent > Duration::from_secs(3)) {
+            scanning = true;
+            scan_round += 1;
+            last_scan_at = Some(now);
+            let seed = target.current().0;
+            let tx = disc_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(discover::scan(&seed));
+            });
         }
 
         std::thread::sleep(Duration::from_millis(2));
@@ -365,26 +504,34 @@ fn main() -> Result<()> {
 // ---------------------------------------------------------------- 启动参数
 
 struct Options {
-    host: String,
+    host: Option<String>,
     pin: bool,
     frameless: bool,
     no_pin: bool,
     no_frameless: bool,
+    scan: bool,
 }
 
 fn print_usage() {
-    eprintln!("用法: lan-mirror-desktop <手机IP> [选项]");
+    eprintln!("用法: lan-mirror-desktop [手机IP] [选项]");
+    eprintln!();
+    eprintln!("不写手机 IP 时用上次连过的地址；连不上会自动扫局域网找手机，");
+    eprintln!("手机换了 IP 也能自己跟上，不需要手动改。Cmd+I 可以立刻重扫。");
     eprintln!();
     eprintln!("选项:");
     eprintln!("  -p, --pin          启动即钉住（窗口置顶）");
     eprintln!("  -f, --frameless    无边框，配合 --pin 当桌面小窗用");
     eprintln!("      --no-pin       忽略上次记住的状态，强制不置顶");
     eprintln!("      --no-frameless 忽略上次记住的状态，强制带边框");
+    eprintln!("      --scan         只扫一遍局域网，打印找到的手机就退出");
     eprintln!("  -h, --help         显示本帮助");
     eprintln!();
     eprintln!("窗口内操作:");
-    eprintln!("  右上角的开关        点一下 = 钉住/取消钉住（状态会记住）");
+    eprintln!("  右上角             无边框时：× 退出、— 最小化、开关 = 钉住/取消（状态会记住）");
+    eprintln!("                     带边框时只有钉住开关，最小化/关闭用系统红绿灯");
     eprintln!("  Cmd+P / Cmd+B       钉住 / 有框无框");
+    eprintln!("  Cmd+I              换设备（重扫局域网）");
+    eprintln!("  Cmd+M / Cmd+W       最小化 / 退出");
     eprintln!("  Cmd+左键拖拽        移动窗口（无边框时唯一的挪窗方式）");
     eprintln!("  Cmd+Q              退出");
     eprintln!();
@@ -397,6 +544,7 @@ fn parse_options() -> Options {
     let mut frameless = false;
     let mut no_pin = false;
     let mut no_frameless = false;
+    let mut scan = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -409,6 +557,7 @@ fn parse_options() -> Options {
             "-f" | "--frameless" => frameless = true,
             "--no-pin" => no_pin = true,
             "--no-frameless" => no_frameless = true,
+            "--scan" => scan = true,
             other if other.starts_with('-') => {
                 eprintln!("未知参数: {other}");
                 print_usage();
@@ -425,16 +574,24 @@ fn parse_options() -> Options {
     }
 
     let Some(host) = host else {
-        print_usage();
-        std::process::exit(2);
+        // 双击启动走这里：不当作错误，交给后面的自动发现/弹框
+        return Options {
+            host: None,
+            pin,
+            frameless,
+            no_pin,
+            no_frameless,
+            scan,
+        };
     };
 
     Options {
-        host,
+        host: Some(normalize_host(&host)),
         pin,
         frameless,
         no_pin,
         no_frameless,
+        scan,
     }
 }
 
@@ -450,16 +607,154 @@ struct WindowState {
     frameless: bool,
 }
 
-/// 放 Application Support 而不是项目目录：这是运行期状态，不该进仓库
-fn state_path() -> Option<PathBuf> {
+/// 放 Application Support 而不是项目目录：这是运行期状态，不该进仓库。
+/// 从访达双击 .app 启动时工作目录是 `/`，所以任何配置都不能用相对路径。
+fn app_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("lan-mirror")
-            .join("window.txt"),
+            .join("lan-mirror"),
     )
+}
+
+fn state_path() -> Option<PathBuf> {
+    Some(app_dir()?.join("window.txt"))
+}
+
+fn host_path() -> Option<PathBuf> {
+    Some(app_dir()?.join("host.txt"))
+}
+
+/// 上次连过的手机地址，双击启动时直接用
+fn load_last_host() -> Option<String> {
+    let text = fs::read_to_string(host_path()?).ok()?;
+    let host = normalize_host(&text);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn save_last_host(host: &str) {
+    let Some(path) = host_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, format!("{host}\n"));
+}
+
+/// 把用户输入整理成裸 `ip`：
+/// 允许直接粘 App 上的 `192.168.1.23:27184`，也容忍 `ws://` 和结尾斜杠
+fn normalize_host(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for prefix in ["ws://", "wss://", "http://", "https://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    let mut s = s.trim().trim_end_matches('/').to_string();
+    if let Some(rest) = s.strip_suffix(":27184") {
+        s = rest.to_string();
+    }
+    s
+}
+
+/// 用系统弹框问 IP。扫不到设备、或者用户主动要手填时用，省得为了填个地址去开终端。
+/// osascript 的 display dialog 不需要任何额外权限；用户点取消则返回 None。
+fn ask_host(default: &str, prompt: &str) -> Option<String> {
+    let default = default.replace(['"', '\\'], "");
+    let prompt = prompt.replace(['"', '\\'], "");
+    let script = format!(
+        r#"display dialog "{prompt}" default answer "{default}" with title "lan-mirror 投屏" buttons {{"取消", "连接"}} default button "连接""#
+    );
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .ok()?;
+    // 点取消时 osascript 退出码是 1，stdout 为空
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 输出形如：button returned:连接, text returned:192.168.1.23
+    // 被系统自动收起时会多一段 ", gave up:true"，所以按逗号切段取，别整串当 IP
+    let host = normalize_host(
+        text.split(", ")
+            .find_map(|seg| seg.strip_prefix("text returned:"))
+            .unwrap_or(""),
+    );
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// 列出扫到的手机让用户挑，顺带提供「手动输入」。
+/// 用 choose from list 而不是自己画列表：不引 UI 库，也不占 SDL 的渲染线程。
+fn pick_device(devices: &[discover::Device], current: &str) -> Option<String> {
+    const MANUAL: &str = "手动输入 IP…";
+    if devices.is_empty() {
+        return ask_host(
+            if current.is_empty() { "192.168.1." } else { current },
+            "请输入手机 IP（手机 App 首页会显示 192.168.1.23:27184 这种）：",
+        );
+    }
+
+    // AppleScript 的列表用逗号分隔，元素里的逗号和引号会截断，先替掉
+    let esc = |s: &str| s.replace(['"', '\\'], "").replace(',', "，");
+    let labels: Vec<String> = devices.iter().map(|d| d.label()).collect();
+    let mut items: Vec<String> = labels.iter().map(|s| format!("\"{}\"", esc(s))).collect();
+    items.push(format!("\"{MANUAL}\""));
+
+    // 默认选中当前这台，回车就是「继续用它」
+    let default = devices
+        .iter()
+        .position(|d| d.ip == current)
+        .map(|i| labels[i].clone())
+        .unwrap_or_else(|| labels[0].clone());
+
+    let script = format!(
+        r#"set r to choose from list {{{}}} with title "lan-mirror 选择设备" with prompt "局域网里找到 {} 台手机：" default items {{"{}"}} OK button name "连接" cancel button name "取消"
+if r is false then
+	return ""
+end if
+return item 1 of r"#,
+        items.join(", "),
+        devices.len(),
+        esc(&default)
+    );
+
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if picked.is_empty() {
+        return None;
+    }
+    if picked.starts_with("手动输入") {
+        return ask_host(
+            if current.is_empty() { "192.168.1." } else { current },
+            "请输入手机 IP（手机 App 首页会显示 192.168.1.23:27184 这种）：",
+        );
+    }
+    // 每行都是「IP · 设备名 · 分辨率」，行首就是 IP
+    let ip = picked.split_whitespace().next()?.to_string();
+    if ip.is_empty() {
+        None
+    } else {
+        Some(ip)
+    }
 }
 
 fn load_state() -> Option<WindowState> {

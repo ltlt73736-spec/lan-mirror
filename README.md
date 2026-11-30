@@ -41,6 +41,8 @@ desktop/            PC 端客户端（Rust + SDL2 + FFmpeg）
   src/net.rs                    两条 WebSocket 连接线程
   src/decode.rs                 FFmpeg 软解，输出 YUV420P
   src/protocol.rs               帧解析、AVCC → Annex-B、控制事件编码
+  src/discover.rs               局域网扫描找手机（IP 变了也能自己连上）
+  bundle.py                     打包成 macOS .app（依赖库一起塞进去）
 web/                备用客户端（原生 JS + WebCodecs，零构建，适合临时用/无法编译 Rust 时）
 docs/protocol.md    传输协议定义
 ```
@@ -120,8 +122,11 @@ cargo run --release -- 192.168.x.x
 | Ctrl+Tab | 最近任务 |
 | Ctrl+Q / Cmd+Q | 退出（不能用 Esc 退，它被占成返回键了） |
 | **右上角开关** | **钉住 / 取消钉住，蓝色为已钉住** |
+| **右上角 × / —** | **关闭 / 最小化（只有无边框窗口才有，带边框时用系统红绿灯）** |
 | Cmd+P | 钉住 / 取消（和开关等效） |
 | Cmd+B | 有边框 / 无边框 |
+| Cmd+I | 换设备（立刻重扫局域网） |
+| Cmd+M / Cmd+W | 最小化 / 退出（等价于点 — 和 ×） |
 | Cmd + 左键拖动 | 移动窗口（无边框时唯一能挪窗的方式） |
 
 「钉住」= 窗口置顶（macOS 的 `NSFloatingWindowLevel`），压在其他窗口上面，
@@ -130,6 +135,54 @@ cargo run --release -- 192.168.x.x
 万一记成了不想要的状态，用 `--no-pin` / `--no-frameless` 启动一次即可强制关掉。
 
 窗口标题会实时显示分辨率和帧率，对不上 30fps 就说明网络或解码跟不上。
+
+### 3.1 打包成能双击的 .app
+
+```bash
+python3 desktop/bundle.py             # 编译 + 打包，产物 dist/Lan Mirror.app
+python3 desktop/bundle.py --install   # 顺手覆盖 /Applications 里的那份
+```
+
+跑完直接双击 `dist/Lan Mirror.app`，拖进「应用程序」也一样。
+
+浏览器端要填 IP 是因为它跑在网页里；.app 里没有输入框，也**不需要你记 IP**——
+连不上就自己扫局域网：
+
+- 双击后先用上次连过的地址；连续 3 秒没画面就开始扫本机所在网段
+  （254 个地址、96 线程并发探测，实测 0.7 秒扫完）
+- 扫到**一台**就直接切过去，不弹任何框——手机换了 IP、重连了 WiFi 都不用管
+- 扫到**多台**才弹列表让你挑；**一台都没扫到**才弹一次手填框（每次启动最多一次，不骚扰）
+- 运行中按 **Cmd+I** 立刻重扫；连不上时窗口标题也会提示
+- 地址存在 `~/Library/Application Support/lan-mirror/host.txt`，删掉就等于「什么都没记住」
+
+发现走的是「TCP 探 27184 + `/info` 拿设备名」，不是 mDNS：手机端本来就有 `/info`
+这个端点，这样**老版本 APK 也能被找到**，不用为了发现功能让所有人重装。
+
+想单独看看手机现在在哪：
+
+```bash
+"/Applications/Lan Mirror.app/Contents/MacOS/lan-mirror-desktop" --scan
+# 扫描 0.7s，找到 1 台：
+#   192.168.2.144 · HUAWEI ELS-AN00 · 720×1600
+```
+
+前提是两台机器在同一网段；跨网段（访客 WiFi、AP 隔离）扫不到，会退化成手填。
+
+打包做了三件事，都是为了「换台机器也能跑」：
+
+1. `otool -L` 递归找齐所有非系统动态库（ffmpeg 还牵着 x264/x265/opus/dav1d 一串），
+   全部塞进 `Contents/Frameworks`
+2. 用 `install_name_tool` 把引用改成 `@executable_path/../Frameworks/…`，
+   打包后不再依赖 `/opt/homebrew`
+3. 改完 Mach-O 原签名必然失效，Apple Silicon 上不重签会直接被 kill，所以逐个 ad-hoc 重签
+
+两个容易踩的坑：
+
+- **Homebrew 的 `libSDL2-2.0.0.dylib` 是 sdl2-compat，只是个壳**，真正干活的是 SDL3，
+  而且是运行期 `dlopen` 找的——`otool` 里看不到这条依赖。漏了它双击就弹
+  `Failed loading SDL3 library.`。它按 `@loader_path/libSDL3.dylib` 优先查找，
+  所以只要把 SDL3 复制到壳旁边改名 `libSDL3.dylib` 就行，`bundle.py` 已自动处理。
+- macOS 15 起首次连接局域网地址会弹「允许查找本地网络设备」，点允许，否则一直连不上。
 
 ### 4. 备用：浏览器客户端
 
@@ -152,6 +205,20 @@ ffplay -fflags nobuffer -flags low_delay -framedrop tcp://192.168.x.x:27183
 ```
 
 出画面 = 采集和编码没问题，问题在客户端；不出画面 = 手机端没起来或端口被拦。
+
+### 后台掉线：一份日志就能定性
+
+手机端「事件日志」里现在有四类关键行。切后台复现一次，看出现的是哪一类：
+
+| 日志 | 含义 | 处置 |
+|---|---|---|
+| `⚠ 心跳中断 N 秒` | 进程被系统**冻结**，这 N 秒里线程一次都没被调度 | 「① 电池白名单」「② 应用启动管理 → 手动管理」两个都得设 |
+| `屏幕熄灭（投影未停…）` | 屏幕灭了。Android 12 上投影不会停，但 VirtualDisplay 不再出新帧 | 投屏期间别让手机熄屏；服务会在亮熄屏时自动补一次屏幕锁 |
+| `视频客户端断开 …：存活 N 秒 / 发出 M 帧` | 链路断了。M 很小 = 一接上就没通；M 几百 = 传着传着断 | 后者多半是网络侧把空闲连接回收了，已加每 2 秒一个 WS ping |
+| `体检：客户端 … 累计 … 帧` | 每 30 秒一条常规体检 | 后台期间帧数还在涨 = 编码器正常，问题在网络；不涨 = 采集停了 |
+
+桌面端断流时窗口标题会显示 `无信号（原因）`，并且 6 秒内自动断开重连；
+连接和握手都带 3 秒超时，不会像以前那样卡在半开连接上「永远连不上，只能重开客户端」。
 
 ## 已知限制
 

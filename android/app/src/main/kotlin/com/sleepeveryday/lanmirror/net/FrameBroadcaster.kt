@@ -28,6 +28,11 @@ class FrameBroadcaster {
     var height: Int = 0
         private set
 
+    /** 累计广播出去的帧数。服务定期把写进日志：判断编码器在后台还有没有在工作 */
+    @Volatile
+    var framesOut = 0L
+        private set
+
     fun setConfig(data: ByteArray, w: Int, h: Int) {
         config = data
         width = w
@@ -48,6 +53,7 @@ class FrameBroadcaster {
     }
 
     fun broadcast(flag: Int, payload: ByteArray, off: Int, len: Int) {
+        framesOut++
         for (s in sinks) {
             try {
                 s.onFrame(flag, payload, off, len)
