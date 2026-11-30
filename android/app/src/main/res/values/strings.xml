@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">lan-mirror</string>
+    <string name="accessibility_label">lan-mirror 远程控制</string>
+    <string name="accessibility_description">允许电脑端在局域网内点击、滑动、返回手机界面。只在你主动开启并连接时工作。</string>
+    <string name="notif_channel">投屏服务</string>
+    <string name="notif_title">lan-mirror 正在投屏</string>
+</resources>

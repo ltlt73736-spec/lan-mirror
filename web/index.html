@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lan-mirror</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="bar">
+  <input id="host" placeholder="手机 IP，如 192.168.1.23" value="">
+  <button id="connect">连接</button>
+  <span id="status">未连接</span>
+  <span id="meta"></span>
+</div>
+
+<div id="stage">
+  <canvas id="screen"></canvas>
+  <div id="hint">
+    <p>填入手机 IP 后点连接</p>
+    <p class="dim">手机上需要先「开始投屏」，并且已开启无障碍才能控制</p>
+  </div>
+</div>
+
+<div class="foot">
+  <span>左键点击 · 右键返回 · 滚轮滑动 · Esc 返回 · Home 键回桌面</span>
+  <span id="fps" class="dim"></span>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

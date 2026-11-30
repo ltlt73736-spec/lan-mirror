@@ -1,0 +1,11 @@
+.gradle/
+build/
+target/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+*.h264
+*.mp4
+node_modules/

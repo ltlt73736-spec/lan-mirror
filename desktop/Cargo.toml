@@ -1,0 +1,16 @@
+[package]
+name = "lan-mirror-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "局域网安卓投屏客户端：WebSocket 收 H.264，FFmpeg 软解，SDL2 渲染"
+
+[dependencies]
+anyhow = "1.0"
+sdl2 = "0.39"
+tungstenite = "0.30"
+ffmpeg-next = "9.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

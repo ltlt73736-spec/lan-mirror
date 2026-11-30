@@ -1,0 +1,134 @@
+//! FFmpeg 解码封装。
+//!
+//! 走软解而不是 VideoToolbox：h264 软解在 M 系列芯片上 1080p60 只占单核三成，
+//! 换来的是输出格式固定 YUV420P，SDL 可以直喂 IYUV 纹理，渲染路径最短。
+//! 硬解输出 NV12，还要多一次格式分支。
+
+use anyhow::{anyhow, Result};
+use ffmpeg::format::Pixel;
+use ffmpeg_next as ffmpeg;
+
+use crate::protocol::{avcc_to_annexb, FLAG_CONFIG, FLAG_KEY};
+
+pub struct DecodedFrame {
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 全局初始化，进程里只调一次
+pub fn init() -> Result<()> {
+    ffmpeg::init().map_err(|e| anyhow!("ffmpeg 初始化失败: {e}"))
+}
+
+pub struct Decoder {
+    inner: ffmpeg::decoder::Video,
+    config: Option<Vec<u8>>,
+    frame: ffmpeg::frame::Video,
+}
+
+impl Decoder {
+    pub fn new() -> Result<Self> {
+        let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264)
+            .ok_or_else(|| anyhow!("找不到 H.264 解码器，检查 ffmpeg 是否装全"))?;
+        let ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+        let inner = ctx
+            .decoder()
+            .video()
+            .map_err(|e| anyhow!("打开解码器失败: {e}"))?;
+
+        Ok(Self {
+            inner,
+            config: None,
+            frame: ffmpeg::frame::Video::empty(),
+        })
+    }
+
+    /// 喂一帧，解出来的帧追加到 out。
+    ///
+    /// 关键帧会把缓存的 SPS/PPS 拼在前面一起送——这样连接中途接上、或者丢过包之后，
+    /// 解码器都能从下一个 I 帧自己重建，不需要重连。
+    pub fn push(&mut self, flag: u8, payload: &[u8], out: &mut Vec<DecodedFrame>) -> Result<()> {
+        if flag == FLAG_CONFIG {
+            self.config = Some(avcc_to_annexb(payload));
+            return Ok(());
+        }
+
+        let mut annexb = avcc_to_annexb(payload);
+        if flag == FLAG_KEY {
+            if let Some(cfg) = &self.config {
+                let mut merged = Vec::with_capacity(cfg.len() + annexb.len());
+                merged.extend_from_slice(cfg);
+                merged.extend_from_slice(&annexb);
+                annexb = merged;
+            }
+        }
+        if annexb.is_empty() {
+            return Ok(());
+        }
+
+        let packet = ffmpeg::Packet::copy(&annexb);
+        match self.inner.send_packet(&packet) {
+            Ok(()) => {}
+            // EAGAIN = 解码器还在吃上一批，丢掉这帧，等下一个 I 帧补回来
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
+                return Ok(());
+            }
+            Err(e) => return Err(anyhow!("send_packet: {e}")),
+        }
+
+        while self.inner.receive_frame(&mut self.frame).is_ok() {
+            let w = self.frame.width();
+            let h = self.frame.height();
+            if w == 0 || h == 0 {
+                continue;
+            }
+            if self.frame.format() != Pixel::YUV420P {
+                continue;
+            }
+
+            let y = pack_plane(&self.frame, 0, w as usize, h as usize);
+            let u = pack_plane(&self.frame, 1, (w / 2) as usize, (h / 2) as usize);
+            let v = pack_plane(&self.frame, 2, (w / 2) as usize, (h / 2) as usize);
+
+            out.push(DecodedFrame {
+                y,
+                u,
+                v,
+                width: w,
+                height: h,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// FFmpeg 的帧按 stride 对齐，每行尾部有 padding，
+/// SDL 的 update_yuv 要求紧凑排列，所以逐行剥掉。
+fn pack_plane(frame: &ffmpeg::frame::Video, plane: usize, w: usize, h: usize) -> Vec<u8> {
+    let stride = frame.stride(plane);
+    let data = frame.data(plane);
+
+    if stride == w {
+        let need = w * h;
+        let end = need.min(data.len());
+        let mut out = data[..end].to_vec();
+        out.resize(need, 0);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(w * h);
+    for row in 0..h {
+        let start = row * stride;
+        if start >= data.len() {
+            break;
+        }
+        let end = (start + w).min(data.len());
+        out.extend_from_slice(&data[start..end]);
+    }
+    out.resize(w * h, 0);
+    out
+}
