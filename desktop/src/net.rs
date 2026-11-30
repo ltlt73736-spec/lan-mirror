@@ -130,7 +130,20 @@ fn open_ws(url: &str, host: &str, read_timeout: Duration) -> Result<WebSocket<Tc
                 tcp = Some(s);
                 break;
             }
-            Err(e) => last = Some(anyhow!("{addr}: {e}")),
+            // 两种失败原因对用户完全是两件事，别都糊成「连不上」：
+            // 拒绝连接 = 端口上没人听 = 服务被系统杀了（EMUI 清理后台的典型结果）；
+            // 超时 = 手机还活着但没响应 = 被冻结、休眠或在别的网段。
+            Err(e) => {
+                last = Some(match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => anyhow!(
+                        "手机端服务不在了（端口拒绝连接，多半是被系统杀掉的），去手机上重新「开始投屏」"
+                    ),
+                    std::io::ErrorKind::TimedOut => {
+                        anyhow!("连不上手机（超时：可能被冻结、休眠，或不在同一网络）")
+                    }
+                    _ => anyhow!("连不上手机 {addr}：{e}"),
+                })
+            }
         }
     }
     let tcp = tcp.ok_or_else(|| last.unwrap_or_else(|| anyhow!("没有可用地址")))?;
@@ -201,9 +214,9 @@ fn video_session(
     status: &Status,
 ) -> Result<()> {
     let url = video_url(host);
-    // 连接和握手都带超时；收发阶段用 300ms 读超时，好让 stop 标志及时生效
-    let mut ws = open_ws(&url, host, Duration::from_millis(300))
-        .map_err(|e| anyhow!("连不上 {url}: {e}"))?;
+    // 连接和握手都带超时；收发阶段用 300ms 读超时，好让 stop 标志及时生效。
+    // open_ws 的报错已经自带「为什么连不上」，这里不再套一层前缀，免得标题过长。
+    let mut ws = open_ws(&url, host, Duration::from_millis(300))?;
 
     let mut decoder = Decoder::new()?;
     let mut decoded = Vec::with_capacity(4);

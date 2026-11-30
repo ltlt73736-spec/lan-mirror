@@ -114,6 +114,17 @@ object EventLog {
         return if (p.getBoolean("abnormal", false)) p.getLong("abnormal_at", 0L) else 0L
     }
 
+    /**
+     * 服务连续跑够久就撤掉「上次被杀」的提示。
+     * 不然把后台权限设好之后，首页会一直红着，看着像还在坏。
+     * 真被杀的话下次启动会重新置上。
+     */
+    fun clearAbnormal(ctx: Context) {
+        val p = prefs(ctx)
+        if (!p.getBoolean("abnormal", false)) return
+        p.edit().putBoolean("abnormal", false).putLong("abnormal_at", 0L).apply()
+    }
+
     /** 上一次结束的原因（跨进程保留，供首页显示）。 */
     fun lastEndReason(ctx: Context): String? =
         prefs(ctx).getString("end_reason", null)

@@ -291,6 +291,9 @@ class MirrorService : Service() {
                         "屏幕锁=${wakeLock?.isHeld == true} · 投影=$projectionAlive"
                 )
             }
+            // 连续跑够 5 分钟没被杀，就把首页那条「上次被杀」的红字撤掉——
+            // 后台权限设好之后一直红着，会让人以为还没修好
+            if (tick == 100) EventLog.clearAbnormal(this@MirrorService)
 
             val v = rawServer?.isListening == true
             val w = wsServer?.isListening == true

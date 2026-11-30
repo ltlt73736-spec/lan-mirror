@@ -79,35 +79,50 @@ class H264Encoder(
             )
         )
 
+        val candidates = codecCandidates()
         val failures = StringBuilder()
-        for (a in attempts) {
-            for (name in codecCandidates()) {
-                try {
-                    val c = configure(name, a)
-                    codec = c
-                    width = a.w
-                    height = a.h
-                    fps = a.fps
-                    running = true
-                    thread = Thread({ encodeLoop(c) }, "h264-encoder").apply {
-                        isDaemon = true
-                        start()
-                    }
-                    Log.i(
-                        TAG,
-                        "编码器就绪：${c.name} ${a.w}x${a.h}@${a.fps} 低延迟=${a.lowLatency}"
-                    )
-                    return
-                } catch (t: Throwable) {
-                    failures.append("\n· ").append(name ?: "系统默认")
-                        .append(' ').append(a.w).append('x').append(a.h)
-                        .append('@').append(a.fps).append("：")
-                        .append(t.javaClass.simpleName).append(' ').append(t.message ?: "")
-                    Log.w(TAG, "编码器尝试失败 ${name ?: "默认"} ${a.w}x${a.h}@${a.fps}", t)
-                }
+
+        // 第一轮：只用硬件编码器。参数按「低延迟 → 关低延迟 → 30fps」退，
+        // 但**不降到 3/4 分辨率**——宁可回来用软件编码器，也不拿清晰度换功耗。
+        for (name in candidates.hardware) {
+            for (a in attempts.take(3)) {
+                if (tryStart(name, a, failures)) return
             }
         }
+
+        // 第二轮：系统默认 + 软件编码器，四档全退。这就是改动之前的老路径，
+        // 硬件不可用（或这台机器的硬件编码器不吃这组分辨率）时行为完全不变。
+        for (name in candidates.fallback) {
+            for (a in attempts) {
+                if (tryStart(name, a, failures)) return
+            }
+        }
+
         throw IllegalStateException("没有可用的 H.264 编码器$failures")
+    }
+
+    private fun tryStart(name: String?, a: Attempt, failures: StringBuilder): Boolean {
+        return try {
+            val c = configure(name, a)
+            codec = c
+            width = a.w
+            height = a.h
+            fps = a.fps
+            running = true
+            thread = Thread({ encodeLoop(c) }, "h264-encoder").apply {
+                isDaemon = true
+                start()
+            }
+            Log.i(TAG, "编码器就绪：${c.name} ${a.w}x${a.h}@${a.fps} 低延迟=${a.lowLatency}")
+            true
+        } catch (t: Throwable) {
+            failures.append("\n· ").append(name ?: "系统默认")
+                .append(' ').append(a.w).append('x').append(a.h)
+                .append('@').append(a.fps).append("：")
+                .append(t.javaClass.simpleName).append(' ').append(t.message ?: "")
+            Log.w(TAG, "编码器尝试失败 ${name ?: "默认"} ${a.w}x${a.h}@${a.fps}", t)
+            false
+        }
     }
 
     private fun configure(name: String?, a: Attempt): MediaCodec {
@@ -150,19 +165,45 @@ class H264Encoder(
         }
     }
 
-    /** 先试系统默认编码器，再遍历所有支持 AVC 的编码器（海思/高通可能各有一个）。 */
-    private fun codecCandidates(): List<String?> {
-        val list = ArrayList<String?>()
-        list.add(null)
+    /**
+     * 编码器候选分成两组：硬件一组、兜底一组（系统默认 + 软件实现）。
+     *
+     * 之前是「系统默认 → 其余」，结果在这台机器（ELS-AN00 / Kirin 990 / Android 12）上，
+     * 系统默认挑中的是 `c2.android.avc.encoder` —— Codec2 的**软件**编码器。
+     * 720x1600@60 全走 CPU，实测就是它把手机顶到「高耗电」那一档：
+     * 屏幕常亮 + 软件编码 60fps，两条都正好踩在 EMUI 的耗电判定上，
+     * 于是切后台约一分钟进程就被 SIGKILL（日志里没有 onDestroy）。
+     *
+     * 硬件编码器（`OMX.hisi.*` 之类）功耗低一个数量级。它不一定接受这组分辨率，
+     * 不接受就在 configure 里抛异常，循环继续试下一个候选、最后落到软件编码器，
+     * 和改之前完全一致，不会把能用的投屏弄挂。
+     */
+    private class Candidates(val hardware: List<String>, val fallback: List<String?>)
+
+    private fun codecCandidates(): Candidates {
+        val hardware = ArrayList<String>()
+        val software = ArrayList<String?>()
         runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                 .filter { info ->
                     info.isEncoder &&
-                        info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
+                        info.supportedTypes.any { it.equals(MIME, ignoreCase = true) } &&
+                        // .secure 需要安全 surface，拿来投屏必然 configure 失败，直接跳过
+                        !info.name.contains("secure", ignoreCase = true)
                 }
-                .forEach { list.add(it.name) }
+                .forEach { info ->
+                    if (isHardware(info)) hardware.add(info.name) else software.add(info.name)
+                }
         }
-        return list
+        // null = 系统默认，排在软件实现之前：它本来就是老路径的第一次尝试
+        return Candidates(hardware, listOf<String?>(null) + software)
+    }
+
+    private fun isHardware(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return info.isHardwareAccelerated
+        // API 28 及以下没有现成标志，按名字判断：c2.android.* / OMX.google.* 都是软件实现
+        val n = info.name.lowercase()
+        return !(n.startsWith("c2.android") || n.startsWith("omx.google") || n.contains(".sw."))
     }
 
     private fun align8(v: Int): Int {
