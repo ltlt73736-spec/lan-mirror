@@ -25,6 +25,9 @@ import android.widget.TextView
 import com.sleepeveryday.lanmirror.net.Protocol
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 刻意不用 appcompat / 任何 androidx 依赖：整个 APK 只依赖 Android SDK 本身，
