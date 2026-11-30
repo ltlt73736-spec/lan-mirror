@@ -1,11 +1,27 @@
-.gradle/
+# ---- 构建产物 ----
+# 无斜杠前缀的 build/ 会匹配任意层级，android/app/build 也在内
 build/
+# 上次构建被改名挪开的目录（Gradle 删不掉时的临时处理）
+build.stale-*/
 target/
-local.properties
-*.iml
-.idea/
-.DS_Store
-captures/
+.gradle/
+*.apk
+*.aab
 *.h264
 *.mp4
+captures/
+
+# ---- 本机环境相关，换机器就失效 ----
+local.properties
+.DS_Store
+*.iml
+.idea/
+
+# ---- 依赖 ----
 node_modules/
+
+# ---- 本机临时物，不属于项目内容 ----
+# 局域网分发页和 APK 副本（传 APK 用别的方式，仓库里不留）
+dist/
+# 配套的分发脚本，同上
+tools/serve-apk.py

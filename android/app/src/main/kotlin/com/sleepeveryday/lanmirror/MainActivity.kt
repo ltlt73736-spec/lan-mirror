@@ -35,6 +35,8 @@ class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
     private lateinit var addressView: TextView
+    private lateinit var crashView: TextView
+    private lateinit var clearCrashBtn: Button
 
     private val projectionManager by lazy {
         getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -44,6 +46,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
         requestNotificationPermission()
+        showLastCrash()
     }
 
     override fun onResume() {
@@ -74,6 +77,24 @@ class MainActivity : Activity() {
             it.setLineSpacing(0f, 1.3f)
         }
         root.addView(statusView)
+
+        // 上次异常直接摆在这里：本机没有 adb，拿不到 logcat，屏幕就是唯一通道。
+        crashView = text("", 11f, "#FF8A8A").also {
+            it.typeface = android.graphics.Typeface.MONOSPACE
+            it.setTextIsSelectable(true)
+            it.setBackgroundColor(Color.parseColor("#2A1B1B"))
+            it.setPadding(dp(12), dp(12), dp(12), dp(12))
+            it.setLineSpacing(0f, 1.15f)
+            it.visibility = View.GONE
+        }
+        root.addView(crashView)
+
+        clearCrashBtn = button("清除错误信息", "#3A2B2B") {
+            CrashLog.clear(this)
+            crashView.visibility = View.GONE
+            clearCrashBtn.visibility = View.GONE
+        }.also { it.visibility = View.GONE }
+        root.addView(clearCrashBtn)
 
         root.addView(button("开始投屏", "#2E7D5B") { requestCapture() })
         root.addView(button("打开无障碍设置（用于控制）", "#3A4A63") {
@@ -153,6 +174,14 @@ class MainActivity : Activity() {
         }
         // 服务里要建 VirtualDisplay，给它一点时间再刷新
         statusView.postDelayed({ refresh() }, 800)
+    }
+
+    /** 把上次落盘的异常贴到首页，最多 20 行——够看清异常类型和前三层调用栈。 */
+    private fun showLastCrash() {
+        val record = CrashLog.read(this) ?: return
+        crashView.text = record.lineSequence().take(20).joinToString("\n")
+        crashView.visibility = View.VISIBLE
+        clearCrashBtn.visibility = View.VISIBLE
     }
 
     private fun refresh() {

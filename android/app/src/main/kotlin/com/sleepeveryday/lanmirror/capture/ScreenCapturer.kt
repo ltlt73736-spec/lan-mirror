@@ -43,8 +43,9 @@ class ScreenCapturer(private val context: Context) {
     }
 
     /**
-     * 单独拆出来，是因为 Android 14 要求：必须先拿到 MediaProjection token，
-     * 才能 startForeground(type = mediaProjection)，顺序反了直接崩。
+     * 单独拆出来，是因为顺序有讲究：Android 14 要求进程里先有一个
+     * type=mediaProjection 的前台服务在跑，才允许调用 getMediaProjection()。
+     * 所以调用方必须 startForeground() 之后再来这里，反了会抛 SecurityException。
      */
     fun obtainProjection(resultCode: Int, data: Intent): MediaProjection {
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager

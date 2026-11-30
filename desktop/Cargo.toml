@@ -6,7 +6,10 @@ description = "局域网安卓投屏客户端：WebSocket 收 H.264，FFmpeg 软
 
 [dependencies]
 anyhow = "1.0"
-sdl2 = "0.39"
+# use-pkgconfig 不能省：sdl2-sys 0.39 把 pkg-config 探测放在这个特性后面，
+# 不开启时只 emit `-l SDL2`、不带 -L，Homebrew 的 /opt/homebrew/lib 不在 ld
+# 默认搜索路径里，链接会报 "library 'SDL2' not found"。
+sdl2 = { version = "0.39", features = ["use-pkgconfig"] }
 tungstenite = "0.30"
 ffmpeg-next = "9.1"
 

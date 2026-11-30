@@ -34,6 +34,11 @@ class MirrorService : Service() {
         @Volatile
         var running = false
             private set
+
+        /** 最近一次启动失败的原因，首页直接显示，不用 adb 也能看到。 */
+        @Volatile
+        var lastError: String? = null
+            private set
     }
 
     private var encoder: H264Encoder? = null
@@ -60,8 +65,12 @@ class MirrorService : Service() {
                 if (data != null) {
                     try {
                         startMirroring(code, data)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "启动失败", e)
+                    } catch (e: Throwable) {
+                        // 抓到 Throwable 而不是 Exception：华为 ROM 上有些失败是
+                        // NoSuchMethodError / ExceptionInInitializerError 这类 Error。
+                        CrashLog.record(this, e, "启动投屏")
+                        lastError = describe(e)
+                        stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
                 }
@@ -73,6 +82,14 @@ class MirrorService : Service() {
 
     private fun startMirroring(resultCode: Int, data: Intent) {
         if (running) return
+
+        // 第一件事必须是立起前台服务，两个硬约束都指向这里：
+        //  1) Android 14 起，getMediaProjection() 要求进程里已经存在 type=mediaProjection
+        //     的前台服务，否则抛 SecurityException；
+        //  2) startForegroundService() 之后 5 秒内必须调用 startForeground()，
+        //     否则系统抛 RemoteServiceException 直接杀进程（表现就是点按钮闪退）。
+        // 之前的顺序是「先 obtainProjection 再 startForeground」，两条都踩了。
+        startForegroundNow()
 
         val cap = ScreenCapturer(this)
         capturer = cap
@@ -96,9 +113,7 @@ class MirrorService : Service() {
         enc.start()
         encoder = enc
 
-        // 顺序不能换：先拿 token，再起前台服务（Android 14 的硬要求），最后建 VirtualDisplay
         cap.obtainProjection(resultCode, data)
-        startForegroundNow()
 
         cap.onStopped = {
             Log.i(TAG, "MediaProjection 被系统停止")

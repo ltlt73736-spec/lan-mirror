@@ -101,11 +101,11 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     let cmd = keymod & (Mod::LGUIMOD | Mod::RGUIMOD | Mod::LCTRLMOD | Mod::RCTRLMOD);
-                    if key == Keycode::Q && cmd != Mod::NONE {
+                    if key == Keycode::Q && !cmd.is_empty() {
                         running = false;
                     } else if key == Keycode::Home {
                         let _ = tx.send(protocol::simple_event(protocol::TYPE_HOME));
-                    } else if key == Keycode::Tab && cmd != Mod::NONE {
+                    } else if key == Keycode::Tab && !cmd.is_empty() {
                         let _ = tx.send(protocol::simple_event(protocol::TYPE_RECENTS));
                     }
                 }

@@ -62,16 +62,25 @@ docs/protocol.md    传输协议定义
 
 ### 1. 构建 APK
 
-⚠️ **本机磁盘只剩 2.2G，不建议在本机构建**（Gradle 发行版 + AGP 依赖约需 1.2G）。
-
-用 Android Studio 打开 `android/` 目录即可，首次打开会自动生成 `gradle/wrapper` 并下载依赖。
-或者在有空间的机器上：
+已在本机验证通过（AGP 8.13.2 + Kotlin 2.2.20 + Gradle 8.14，产物 874KB）：
 
 ```bash
-cd android && gradle wrapper && ./gradlew :app:assembleDebug
+cd android
+./gradlew :app:assembleDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-要求：JDK 17（本机已满足）、Android SDK 34。
+要求：JDK 17、Android SDK（`local.properties` 里写 `sdk.dir`，compileSdk 35 / build-tools 36）。
+
+两个环境上的坑：
+
+- Gradle 会删除上次构建的 class 文件，本机沙箱禁止在项目目录内 `unlink`，需要放开沙箱执行，
+  否则报 `Unable to delete directory .../kotlin-classes/debug`。它不是代码错误。
+- 若仍报同一句，`./gradlew --stop && pkill -f KotlinCompileDaemon`，再把 `app/build`
+  改名成别的名字（不是删除），然后 `-Pkotlin.incremental=false` 重编。
+
+`sourceSets["main"].java.srcDirs("src/main/kotlin")` 是必须的——Kotlin 源码放在 `kotlin/` 目录时
+AGP 不会自动识别，删掉这行会编译出「找不到类」。
 
 ### 2. 装到手机并授权
 

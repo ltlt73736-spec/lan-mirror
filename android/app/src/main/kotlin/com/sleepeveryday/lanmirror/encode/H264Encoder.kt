@@ -2,33 +2,49 @@ package com.sleepeveryday.lanmirror.encode
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.Surface
 import com.sleepeveryday.lanmirror.net.Protocol
 import java.nio.ByteBuffer
 
 /**
- * MediaCodec Surface 模式硬编。
+ * MediaCodec Surface 模式硬编，带降级重试。
  *
- * 三个不能省的参数：
- *  - COLOR_FormatSurface：走 GPU 直通，省掉一次 YUV 拷贝，延迟降一半
- *  - BITRATE_MODE_CBR：VBR 在滑动时会瞬间拉高码率导致卡顿
- *  - KEY_LOW_LATENCY（API 30+）：让编码器不攒帧，这是能不能做到 60fps 不卡的关键
+ * 三个关键参数：COLOR_FormatSurface（GPU 直通）、CBR（滑动时码率不飙）、
+ * KEY_LOW_LATENCY（API 30+，让编码器不攒帧）。
+ *
+ * 但这些参数**不是所有机型都吃**。华为 Kirin 上常见的情况是
+ * 「1600 长边 + 60fps + LOW_LATENCY」直接 configure 失败，抛
+ * MediaCodec.CodecException，整个投屏起不来、前台服务几秒后自己退掉。
+ * 所以这里按「去低延迟 → 降帧率 → 降分辨率」的顺序退，全都失败才抛。
  */
 class H264Encoder(
-    private val width: Int,
-    private val height: Int,
+    private val targetWidth: Int,
+    private val targetHeight: Int,
     private val bitrate: Int = 8_000_000,
-    private val fps: Int = 60,
+    private val targetFps: Int = 60,
     private val onFrame: (flag: Int, data: ByteArray, off: Int, len: Int) -> Unit,
     private val onConfig: (ByteArray) -> Unit
 ) {
 
     companion object {
+        private const val TAG = "lan-mirror"
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
     }
+
+    /** 实际生效的参数可能低于请求值，调用方必须用这三个去建 VirtualDisplay。 */
+    var width = targetWidth
+        private set
+    var height = targetHeight
+        private set
+    var fps = targetFps
+        private set
+    var codecName: String = ""
+        private set
 
     @Volatile
     lateinit var inputSurface: Surface
@@ -43,35 +59,115 @@ class H264Encoder(
     @Volatile
     private var lastConfig: ByteArray? = null
 
+    private data class Attempt(
+        val w: Int,
+        val h: Int,
+        val fps: Int,
+        val lowLatency: Boolean
+    )
+
     fun start() {
-        val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
+        val attempts = listOf(
+            Attempt(targetWidth, targetHeight, targetFps, lowLatency = true),
+            Attempt(targetWidth, targetHeight, targetFps, lowLatency = false),
+            Attempt(targetWidth, targetHeight, 30, lowLatency = false),
+            Attempt(
+                align8(targetWidth * 3 / 4),
+                align8(targetHeight * 3 / 4),
+                30,
+                lowLatency = false
+            )
+        )
+
+        val failures = StringBuilder()
+        for (a in attempts) {
+            for (name in codecCandidates()) {
+                try {
+                    val c = configure(name, a)
+                    codec = c
+                    width = a.w
+                    height = a.h
+                    fps = a.fps
+                    running = true
+                    thread = Thread({ encodeLoop(c) }, "h264-encoder").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    Log.i(
+                        TAG,
+                        "编码器就绪：${c.name} ${a.w}x${a.h}@${a.fps} 低延迟=${a.lowLatency}"
+                    )
+                    return
+                } catch (t: Throwable) {
+                    failures.append("\n· ").append(name ?: "系统默认")
+                        .append(' ').append(a.w).append('x').append(a.h)
+                        .append('@').append(a.fps).append("：")
+                        .append(t.javaClass.simpleName).append(' ').append(t.message ?: "")
+                    Log.w(TAG, "编码器尝试失败 ${name ?: "默认"} ${a.w}x${a.h}@${a.fps}", t)
+                }
+            }
+        }
+        throw IllegalStateException("没有可用的 H.264 编码器$failures")
+    }
+
+    private fun configure(name: String?, a: Attempt): MediaCodec {
+        val format = MediaFormat.createVideoFormat(MIME, a.w, a.h).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // 1 秒一个 I 帧：掉线重连时最多等 1 秒就能出画面
+            setInteger(MediaFormat.KEY_FRAME_RATE, a.fps)
+            // 1 秒一个 I 帧：掉线重连最多等 1 秒就能出画面
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(
-                MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            // 这两项被个别编码器拒绝时不致命，吞掉继续
+            runCatching {
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                )
+            }
+            if (a.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
             }
         }
 
-        val c = MediaCodec.createEncoderByType(MIME)
-        c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = c.createInputSurface()
-        c.start()
-        codec = c
-        running = true
-        thread = Thread({ encodeLoop(c) }, "h264-encoder").apply {
-            isDaemon = true
-            start()
+        val c = if (name == null) {
+            MediaCodec.createEncoderByType(MIME)
+        } else {
+            MediaCodec.createByCodecName(name)
         }
+
+        try {
+            c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = c.createInputSurface()
+            c.start()
+            codecName = c.name ?: (name ?: "系统默认")
+            return c
+        } catch (t: Throwable) {
+            runCatching { c.release() }
+            throw t
+        }
+    }
+
+    /** 先试系统默认编码器，再遍历所有支持 AVC 的编码器（海思/高通可能各有一个）。 */
+    private fun codecCandidates(): List<String?> {
+        val list = ArrayList<String?>()
+        list.add(null)
+        runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { info ->
+                    info.isEncoder &&
+                        info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
+                }
+                .forEach { list.add(it.name) }
+        }
+        return list
+    }
+
+    private fun align8(v: Int): Int {
+        val a = v and 0xFFFFFFF8.toInt()
+        return if (a < 16) 16 else a
     }
 
     private fun encodeLoop(c: MediaCodec) {
@@ -145,9 +241,13 @@ class H264Encoder(
         val arr = ByteArray(dup.remaining())
         dup.get(arr)
         var off = 0
-        if (arr.size > 4 && arr[0] == 0.toByte() && arr[1] == 0.toByte() && arr[2] == 0.toByte() && arr[3] == 1.toByte()) {
+        if (arr.size > 4 && arr[0] == 0.toByte() && arr[1] == 0.toByte() &&
+            arr[2] == 0.toByte() && arr[3] == 1.toByte()
+        ) {
             off = 4
-        } else if (arr.size > 3 && arr[0] == 0.toByte() && arr[1] == 0.toByte() && arr[2] == 1.toByte()) {
+        } else if (arr.size > 3 && arr[0] == 0.toByte() && arr[1] == 0.toByte() &&
+            arr[2] == 1.toByte()
+        ) {
             off = 3
         }
         return if (off == 0) arr else arr.copyOfRange(off, arr.size)
