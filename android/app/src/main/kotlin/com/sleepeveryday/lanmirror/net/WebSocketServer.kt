@@ -23,7 +23,9 @@ class WebSocketServer(
     private val port: Int,
     private val broadcaster: FrameBroadcaster,
     private val onControl: (ByteArray) -> Unit,
-    private val infoProvider: () -> String
+    private val infoProvider: () -> String,
+    /** 有新客户端接入时回调：调用方借此让编码器立刻产一个 IDR */
+    private val onClient: () -> Unit = {}
 ) {
 
     companion object {
@@ -114,6 +116,9 @@ class WebSocketServer(
         sink.start()
         // register 内部会先补一份 config 帧，否则新客户端解不出画面
         broadcaster.register(sink)
+        // 再要一个 IDR：客户端多半是在流的中间接进来的，
+        // 手上全是 P 帧、没有参考帧，不主动要关键帧就可能等很久都出不来画面
+        onClient()
         try {
             while (running) {
                 if (input.read() < 0) break

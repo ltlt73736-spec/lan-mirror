@@ -11,7 +11,9 @@ import java.net.Socket
  */
 class RawVideoServer(
     private val port: Int,
-    private val broadcaster: FrameBroadcaster
+    private val broadcaster: FrameBroadcaster,
+    /** 有新客户端接入时回调：调用方借此让编码器立刻产一个 IDR */
+    private val onClient: () -> Unit = {}
 ) {
 
     private var server: ServerSocket? = null
@@ -37,6 +39,9 @@ class RawVideoServer(
                     val sink = RawSink(socket)
                     sink.start()
                     broadcaster.register(sink)
+                    // 先补 config，再要 IDR：顺序反过来的话 IDR 会排在 config 前，
+                    // 客户端第一帧仍然缺 SPS/PPS
+                    onClient()
                     Thread({
                         try {
                             // 阻塞读，客户端断开时返回 -1

@@ -100,6 +100,12 @@ cd desktop
 cargo run --release -- 192.168.x.x
 ```
 
+想把窗口当成钉在桌面上的小窗用：
+
+```bash
+./target/release/lan-mirror-desktop 192.168.2.144 --pin --frameless
+```
+
 首次编译约 2～4 分钟，`desktop/target` 会占 600～800MB。
 
 操作方式：
@@ -113,6 +119,15 @@ cargo run --release -- 192.168.x.x
 | Esc | 返回 |
 | Ctrl+Tab | 最近任务 |
 | Ctrl+Q / Cmd+Q | 退出（不能用 Esc 退，它被占成返回键了） |
+| **右上角开关** | **钉住 / 取消钉住，蓝色为已钉住** |
+| Cmd+P | 钉住 / 取消（和开关等效） |
+| Cmd+B | 有边框 / 无边框 |
+| Cmd + 左键拖动 | 移动窗口（无边框时唯一能挪窗的方式） |
+
+「钉住」= 窗口置顶（macOS 的 `NSFloatingWindowLevel`），压在其他窗口上面，
+可以一边看手机画面一边做别的事。窗口位置、尺寸、是否钉住会记在
+`~/Library/Application Support/lan-mirror/window.txt`，下次启动原样还原；
+万一记成了不想要的状态，用 `--no-pin` / `--no-frameless` 启动一次即可强制关掉。
 
 窗口标题会实时显示分辨率和帧率，对不上 30fps 就说明网络或解码跟不上。
 

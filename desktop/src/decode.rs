@@ -46,13 +46,37 @@ impl Decoder {
         })
     }
 
+    /// 是否已经拿到 SPS/PPS。没拿到时解码必然全是 "non-existing PPS"，
+    /// 用来给窗口标题一个比「等待画面」更准确的说法。
+    pub fn has_config(&self) -> bool {
+        self.config.is_some()
+    }
+
     /// 喂一帧，解出来的帧追加到 out。
     ///
     /// 关键帧会把缓存的 SPS/PPS 拼在前面一起送——这样连接中途接上、或者丢过包之后，
     /// 解码器都能从下一个 I 帧自己重建，不需要重连。
     pub fn push(&mut self, flag: u8, payload: &[u8], out: &mut Vec<DecodedFrame>) -> Result<()> {
         if flag == FLAG_CONFIG {
-            self.config = Some(avcc_to_annexb(payload));
+            let annexb = avcc_to_annexb(payload);
+            if annexb.is_empty() {
+                return Ok(());
+            }
+            // config 必须**立刻**喂给解码器，不能只存起来等关键帧。
+            // 原因：手机端靠 BUFFER_FLAG_KEY_FRAME 判断关键帧，但部分编码器
+            // （华为 Kirin 实测）并不给 IDR 打这个标记，于是 FLAG_KEY 永不出现，
+            // SPS/PPS 就永远送不进解码器——表现是刷屏 "non-existing PPS 0 referenced"。
+            // SPS/PPS 单独作为一包喂进去是合法的，h264 解码器会自己存起来。
+            self.config = Some(annexb.clone());
+            let packet = ffmpeg::Packet::copy(&annexb);
+            match self.inner.send_packet(&packet) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Other { errno })
+                    if errno == ffmpeg::util::error::EAGAIN => {}
+                // 配置包解不出画面，报错不必上抛
+                Err(_) => {}
+            }
+            let _ = self.inner.receive_frame(&mut self.frame);
             return Ok(());
         }
 
