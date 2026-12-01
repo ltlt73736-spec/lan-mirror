@@ -80,9 +80,14 @@ object EventLog {
                 .apply()
         }
         p.edit().putBoolean("dirty", true).apply()
+        // 版本号必须进日志：改完代码重新装了一次、结果看到的还是旧行为，
+        // 十次里有八次是因为装的是旧 APK。写在这里就一眼能对上。
+        val ver = runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+        }.getOrNull() ?: "?"
         log(
             ctx,
-            "进程启动 pid=${Process.myPid()} " +
+            "进程启动 v$ver pid=${Process.myPid()} " +
                 "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
         )
     }

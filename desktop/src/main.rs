@@ -17,7 +17,7 @@ mod ui;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,20 @@ const INIT_H: u32 = 854;
 
 /// 点在窗口上的修饰键：Cmd（macOS）/ Ctrl（其它平台）都算
 const MOD_CMD: Mod = Mod::LGUIMOD.union(Mod::RGUIMOD).union(Mod::LCTRLMOD).union(Mod::RCTRLMOD);
+
+/// 鼠标落在哪颗控件上：右上角那一排优先，没命中再问底部导航栏。
+/// 两处都要用，抽出来免得判断顺序在两边写岔（顺序错了会出现「看到高亮但点不动」）。
+fn hot_at(canvas: &Canvas<Window>, frameless: bool, nav_visible: bool, x: i32, y: i32) -> ui::Hot {
+    let top = ui::Bar::new(canvas, frameless).hot(x, y);
+    if top != ui::Hot::None {
+        return top;
+    }
+    if nav_visible {
+        ui::Nav::new(canvas).hot(x, y)
+    } else {
+        ui::Hot::None
+    }
+}
 
 fn main() -> Result<()> {
     let opts = parse_options();
@@ -99,12 +113,14 @@ fn main() -> Result<()> {
         window.set_position(WindowPos::Positioned(x), WindowPos::Positioned(y));
     }
 
-    let mut canvas = window
-        .into_canvas()
-        .accelerated()
-        .present_vsync()
-        .build()
-        .map_err(|e| anyhow!(e))?;
+    // 默认不开 vsync：开着的话每帧都要等到下一个场消隐，画面最多晚 16ms 才上屏。
+    // 投屏本来就是「延迟敏感、撕裂无所谓」，所以默认 immediate + 有帧才重绘；
+    // 万一看着撕裂难受，加 --vsync 回到垂直同步。
+    let mut canvas_builder = window.into_canvas().accelerated();
+    if opts.vsync {
+        canvas_builder = canvas_builder.present_vsync();
+    }
+    let mut canvas = canvas_builder.build().map_err(|e| anyhow!(e))?;
 
     // texture_creator 内部是 Rc，不借用 canvas，所以之后 canvas 还能可变借用
     let creator = canvas.texture_creator();
@@ -113,12 +129,18 @@ fn main() -> Result<()> {
     let latest: net::LatestFrame = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let status: net::Status = Arc::new(Mutex::new("连接中…".to_string()));
+    let cost: net::DecodeCost = Arc::new(AtomicU32::new(0));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     // 目标地址共享给两条线程，Cmd+I 换设备时改这里就够了
     let target = net::Target::new(host.clone());
 
-    let video_thread =
-        net::spawn_video(target.clone(), latest.clone(), stop.clone(), status.clone());
+    let video_thread = net::spawn_video(
+        target.clone(),
+        latest.clone(),
+        stop.clone(),
+        status.clone(),
+        cost.clone(),
+    );
     let control_thread = net::spawn_control(target.clone(), rx, stop.clone());
 
     let mut pump = sdl.event_pump().map_err(|e| anyhow!(e))?;
@@ -136,6 +158,18 @@ fn main() -> Result<()> {
     let mut mod_state = Mod::empty();
     // 鼠标压在哪一颗按钮上（None = 不在按钮上），只存枚举，画的时候不用再算
     let mut hot = ui::Hot::None;
+    // 底部导航栏（返回/主页/最近任务）。Cmd+N 收起，免得挡住画面最底下一行
+    let mut nav_visible = true;
+    // 关掉 vsync 后不能再无脑刷：只有「有新帧 / 按钮高亮变了 / 窗口要重画」才 present
+    let mut last_hot = ui::Hot::None;
+    let mut repaint = true;
+    // MOVE 限流：手机端现在是真·跟手，60~120Hz 足够；每 8ms 最多一条。
+    // 不限的话关了 vsync 主循环能跑到几百 Hz，把控制连接灌满
+    let mut last_move_at = Instant::now() - Duration::from_secs(1);
+    // 滚轮合并：每一格都单独发一次，手机端就会排一长串 140ms 的滑动（滚 3 格 = 卡 0.4 秒）。
+    // 攒 70ms 合成一条，条数放在 dir 里，手机端按条数放大距离
+    let mut wheel_accum: i32 = 0;
+    let mut last_wheel_at = Instant::now() - Duration::from_secs(1);
 
     let mut frame_count = 0u32;
     let mut fps_mark = Instant::now();
@@ -160,7 +194,8 @@ fn main() -> Result<()> {
         println!("目标 {host}");
     }
 
-    println!("右上角：无边框时 × 退出、— 最小化、开关 = 钉住/取消；Cmd+P 钉住，Cmd+B 有框无框，Cmd+I 换设备，Cmd+左键拖窗");
+    println!("底部导航：◁ 返回、○ 主页、□ 最近任务（Cmd+N 收起）；右上角开关 = 钉住/取消");
+    println!("Cmd+P 钉住，Cmd+B 有框无框，Cmd+I 换设备，Cmd+左键拖窗");
 
     while running {
         // 扫描结果回来：决定连哪台
@@ -207,6 +242,8 @@ fn main() -> Result<()> {
                     vid_w = 0;
                     vid_h = 0;
                     window_sized = false;
+                    // 纹理已经丢了，得画一帧黑的，不然窗口上还留着上一台手机的最后一帧
+                    repaint = true;
                     println!("切换到 {new}");
                 }
             }
@@ -242,10 +279,19 @@ fn main() -> Result<()> {
                             pinned = !pinned;
                             canvas.window_mut().set_always_on_top(pinned);
                             persist(&canvas, pinned, frameless);
+                            repaint = true;
                         } else if key == Keycode::B && !cmd.is_empty() {
                             frameless = !frameless;
                             canvas.window_mut().set_bordered(!frameless);
                             persist(&canvas, pinned, frameless);
+                            // 无边框和有边框的控件栏不一样，必须重画
+                            repaint = true;
+                        } else if key == Keycode::N && !cmd.is_empty() {
+                            // 收起 / 展开底部导航栏。收起时顺手清掉高亮，
+                            // 否则鼠标停在原位置、按钮却没了，会留下一个看不见的命中区
+                            nav_visible = !nav_visible;
+                            hot = ui::Hot::None;
+                            repaint = true;
                         } else if key == Keycode::I && !cmd.is_empty() {
                             // 换设备：重新扫一遍局域网，扫到几台列几台，一台都没有再手填
                             force_pick = true;
@@ -276,8 +322,7 @@ fn main() -> Result<()> {
                 Event::MouseButtonDown {
                     mouse_btn, x, y, ..
                 } => {
-                    let bar = ui::Bar::new(&canvas, frameless);
-                    let on_button = bar.hot(x, y);
+                    let on_button = hot_at(&canvas, frameless, nav_visible, x, y);
                     // 无边框窗口没有标题栏，唯一的挪窗手段就是 Cmd + 左键拖
                     let gui = mod_state & (Mod::LGUIMOD | Mod::RGUIMOD);
                     if mouse_btn == MouseButton::Left && on_button != ui::Hot::None {
@@ -287,10 +332,22 @@ fn main() -> Result<()> {
                                 pinned = !pinned;
                                 canvas.window_mut().set_always_on_top(pinned);
                                 persist(&canvas, pinned, frameless);
+                                // 开关的样子变了，没有新帧也得重画一次
+                                repaint = true;
                             }
                             ui::Hot::Min => canvas.window_mut().minimize(),
                             // 和 Cmd+Q 等价：循环退出后会把窗口位置写回配置
                             ui::Hot::Close => running = false,
+                            // 底部导航键：直接发 GLOBAL_ACTION_*，不经过触摸注入
+                            ui::Hot::Back => {
+                                let _ = tx.send(protocol::simple_event(protocol::TYPE_BACK));
+                            }
+                            ui::Hot::Home => {
+                                let _ = tx.send(protocol::simple_event(protocol::TYPE_HOME));
+                            }
+                            ui::Hot::Recents => {
+                                let _ = tx.send(protocol::simple_event(protocol::TYPE_RECENTS));
+                            }
                             ui::Hot::None => {}
                         }
                     } else if mouse_btn == MouseButton::Left && !gui.is_empty() {
@@ -329,7 +386,7 @@ fn main() -> Result<()> {
 
                 Event::MouseMotion { x, y, .. } => {
                     last_mouse = (x, y);
-                    hot = ui::Bar::new(&canvas, frameless).hot(x, y);
+                    hot = hot_at(&canvas, frameless, nav_visible, x, y);
                     if let Some((mx0, my0, wx0, wy0)) = win_drag {
                         canvas.window_mut().set_position(
                             WindowPos::Positioned(wx0 + (x - mx0)),
@@ -342,11 +399,9 @@ fn main() -> Result<()> {
                 }
 
                 Event::MouseWheel { y, .. } => {
+                    // 只累加，真正发出去交给循环末尾按 70ms 合并一次
                     if y != 0 {
-                        let (nx, ny) =
-                            current_viewport(&canvas, vid_w, vid_h).to_norm(last_mouse.0, last_mouse.1);
-                        let dir: i8 = if y > 0 { 1 } else { -1 };
-                        let _ = tx.send(protocol::scroll_event(dir, nx, ny));
+                        wheel_accum = (wheel_accum + y).clamp(-15, 15);
                     }
                 }
 
@@ -365,13 +420,37 @@ fn main() -> Result<()> {
                     }
                 }
 
+                // 被别的窗口盖住再露出来、改大小、从 Dock 还原：都要重画一帧，
+                // 否则关掉 vsync 之后这块区域会一直是空白或旧画面
+                Event::Window {
+                    win_event:
+                        WindowEvent::Exposed
+                        | WindowEvent::Restored
+                        | WindowEvent::Resized(..)
+                        | WindowEvent::SizeChanged(..),
+                    ..
+                } => repaint = true,
+
                 _ => {}
             }
         }
 
-        // 鼠标移动每轮最多发一次，避免把 control 通道灌满
-        if let Some((nx, ny)) = pending_move.take() {
-            let _ = tx.send(protocol::move_event(nx, ny));
+        // 鼠标移动每轮最多发一次，再加 8ms 的下限，避免把 control 通道灌满。
+        // 到点了才 take，没到点就把最新坐标留着，下一轮接着用（不会丢掉最后那一点）
+        if pending_move.is_some() && last_move_at.elapsed() >= Duration::from_millis(8) {
+            if let Some((nx, ny)) = pending_move.take() {
+                last_move_at = Instant::now();
+                let _ = tx.send(protocol::move_event(nx, ny));
+            }
+        }
+
+        // 滚轮合并：70ms 内的所有格数合成一条，条数塞进 dir（±1..±5）
+        if wheel_accum != 0 && last_wheel_at.elapsed() >= Duration::from_millis(70) {
+            let dir = wheel_accum.clamp(-5, 5) as i8;
+            wheel_accum = 0;
+            last_wheel_at = Instant::now();
+            let (nx, ny) = current_viewport(&canvas, vid_w, vid_h).to_norm(last_mouse.0, last_mouse.1);
+            let _ = tx.send(protocol::scroll_event(dir, nx, ny));
         }
 
         // 取最新一帧
@@ -423,21 +502,34 @@ fn main() -> Result<()> {
             }
         }
 
-        canvas.set_draw_color(Color::RGB(10, 12, 16));
-        canvas.clear();
+        // 有新帧、按钮高亮变了、或者窗口要求重画时才 present。
+        // 关掉 vsync 之后既要省 CPU，也不能攒帧：新帧一到就立刻上屏。
+        if got_frame || hot != last_hot || repaint {
+            repaint = false;
+            last_hot = hot;
 
-        if texture.is_some() && vid_w > 0 && vid_h > 0 {
-            let vp = current_viewport(&canvas, vid_w, vid_h);
-            if let Some(t) = &texture {
-                let _ = canvas.copy(t, None, Some(vp.to_rect()));
+            canvas.set_draw_color(Color::RGB(10, 12, 16));
+            canvas.clear();
+
+            if texture.is_some() && vid_w > 0 && vid_h > 0 {
+                let vp = current_viewport(&canvas, vid_w, vid_h);
+                if let Some(t) = &texture {
+                    let _ = canvas.copy(t, None, Some(vp.to_rect()));
+                }
             }
+
+            // 右上角的一排控件画在视频之上，随时可点
+            let bar = ui::Bar::new(&canvas, frameless);
+            bar.draw(&mut canvas, pinned, hot);
+
+            // 底部导航栏（返回 / 主页 / 最近任务）
+            if nav_visible {
+                let nav = ui::Nav::new(&canvas);
+                nav.draw(&mut canvas, hot);
+            }
+
+            canvas.present();
         }
-
-        // 右上角的一排控件画在视频之上，随时可点
-        let bar = ui::Bar::new(&canvas, frameless);
-        bar.draw(&mut canvas, pinned, hot);
-
-        canvas.present();
 
         if got_frame {
             frame_count += 1;
@@ -450,13 +542,23 @@ fn main() -> Result<()> {
             let pin_tag = if pinned { " · 已钉住" } else { "" };
             let (cur_host, _) = target.current();
             let s = status.lock().map(|g| g.clone()).unwrap_or_default();
+            // 解码耗时写成标题的一部分：几个 ms 说明客户端很轻松，
+            // 画面慢半拍就是手机端编码或网络的事，不用在客户端找原因
+            let cost_us = cost.load(Ordering::Relaxed);
+            let cost_tag = if cost_us > 0 {
+                format!(" · 解 {:.1}ms", cost_us as f32 / 1000.0)
+            } else {
+                String::new()
+            };
             let title = if vid_w > 0 {
                 // 有画面时也要把「断流/重连」写出来：fps 归零时窗口还停在最后一帧，
                 // 不标出来根本分不清是程序卡死还是手机那边断了
                 if fps < 0.5 {
                     format!("lan-mirror · {vid_w}×{vid_h} · 无信号（{s}）{pin_tag} · {cur_host}")
                 } else {
-                    format!("lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{pin_tag} · {cur_host}")
+                    format!(
+                        "lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{cost_tag}{pin_tag} · {cur_host}"
+                    )
                 }
             } else {
                 // 没有画面时把视频线程的状态摆在标题上：
@@ -510,6 +612,7 @@ struct Options {
     no_pin: bool,
     no_frameless: bool,
     scan: bool,
+    vsync: bool,
 }
 
 fn print_usage() {
@@ -524,14 +627,19 @@ fn print_usage() {
     eprintln!("      --no-pin       忽略上次记住的状态，强制不置顶");
     eprintln!("      --no-frameless 忽略上次记住的状态，强制带边框");
     eprintln!("      --scan         只扫一遍局域网，打印找到的手机就退出");
+    eprintln!("      --vsync        开垂直同步（默认关：开着一帧最多要等 16ms 才上屏）");
     eprintln!("  -h, --help         显示本帮助");
     eprintln!();
     eprintln!("窗口内操作:");
     eprintln!("  右上角             无边框时：× 退出、— 最小化、开关 = 钉住/取消（状态会记住）");
     eprintln!("                     带边框时只有钉住开关，最小化/关闭用系统红绿灯");
+    eprintln!("  底部导航栏         ◁ 返回、○ 主页、□ 最近任务（点一下就发，不传成触摸）");
     eprintln!("  Cmd+P / Cmd+B       钉住 / 有框无框");
+    eprintln!("  Cmd+N              收起 / 展开底部导航栏（不想它挡住画面时）");
     eprintln!("  Cmd+I              换设备（重扫局域网）");
     eprintln!("  Cmd+M / Cmd+W       最小化 / 退出");
+    eprintln!("  Esc / Home / Cmd+Tab  返回 / 主页 / 最近任务（和导航栏等效）");
+    eprintln!("  右键 / 中键         返回 / 主页");
     eprintln!("  Cmd+左键拖拽        移动窗口（无边框时唯一的挪窗方式）");
     eprintln!("  Cmd+Q              退出");
     eprintln!();
@@ -545,6 +653,7 @@ fn parse_options() -> Options {
     let mut no_pin = false;
     let mut no_frameless = false;
     let mut scan = false;
+    let mut vsync = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -558,6 +667,7 @@ fn parse_options() -> Options {
             "--no-pin" => no_pin = true,
             "--no-frameless" => no_frameless = true,
             "--scan" => scan = true,
+            "--vsync" => vsync = true,
             other if other.starts_with('-') => {
                 eprintln!("未知参数: {other}");
                 print_usage();
@@ -582,6 +692,7 @@ fn parse_options() -> Options {
             no_pin,
             no_frameless,
             scan,
+            vsync,
         };
     };
 
@@ -592,6 +703,7 @@ fn parse_options() -> Options {
         no_pin,
         no_frameless,
         scan,
+        vsync,
     }
 }
 

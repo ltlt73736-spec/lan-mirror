@@ -8,7 +8,7 @@
 //! 外层循环自然重连到新地址——不需要重启进程。
 
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,6 +24,11 @@ pub type LatestFrame = Arc<Mutex<Option<DecodedFrame>>>;
 
 /// 一句话状态，主线程拿去显示在窗口标题上。
 pub type Status = Arc<Mutex<String>>;
+
+/// 单帧解码耗时（微秒，带平滑）。放进标题里，就能一眼看出
+/// 「延迟是客户端解不动，还是手机/网络那边的事」——这个数字很小（个位数 ms），
+/// 说明画面慢半拍不是解码造成的，别在客户端瞎折腾。
+pub type DecodeCost = Arc<AtomicU32>;
 
 /// 手机端端口（视频和控制都挂在 27184 上，用路径区分）
 const PORT: u16 = 27184;
@@ -165,6 +170,7 @@ pub fn spawn_video(
     latest: LatestFrame,
     stop: Arc<AtomicBool>,
     status: Status,
+    cost: DecodeCost,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut last_msg = String::new();
@@ -176,7 +182,7 @@ pub fn spawn_video(
                 thread::sleep(Duration::from_millis(300));
                 continue;
             }
-            if let Err(e) = video_session(&host, gen, &target, &latest, &stop, &status) {
+            if let Err(e) = video_session(&host, gen, &target, &latest, &stop, &status, &cost) {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -212,6 +218,7 @@ fn video_session(
     latest: &LatestFrame,
     stop: &Arc<AtomicBool>,
     status: &Status,
+    cost: &DecodeCost,
 ) -> Result<()> {
     let url = video_url(host);
     // 连接和握手都带超时；收发阶段用 300ms 读超时，好让 stop 标志及时生效。
@@ -254,7 +261,18 @@ fn video_session(
                 };
 
                 decoded.clear();
-                if let Err(e) = decoder.push(frame.flag, frame.payload, &mut decoded) {
+                let t0 = Instant::now();
+                let pushed = decoder.push(frame.flag, frame.payload, &mut decoded);
+                // 单帧抖动没意义，看趋势：7/8 旧值 + 1/8 新值
+                let us = t0.elapsed().as_micros().min(9_999) as u32;
+                let prev = cost.load(Ordering::Relaxed);
+                let next = if prev == 0 {
+                    us
+                } else {
+                    ((prev as u64 * 7 + us as u64) / 8) as u32
+                };
+                cost.store(next, Ordering::Relaxed);
+                if let Err(e) = pushed {
                     eprintln!("解码: {e}");
                     continue;
                 }

@@ -27,8 +27,16 @@ class WebSocketServer(
     private val infoProvider: () -> String,
     /** 有新客户端接入时回调：调用方借此让编码器立刻产一个 IDR */
     private val onClient: () -> Unit = {},
+    /** 发送队列溢出（丢了帧）时回调：调用方借此补一个 IDR，别让画面花到下一秒 */
+    private val onStarved: () -> Unit = {},
     /** 状态变化回调（只在变化时调用，不做轮询） */
-    private val onState: (String) -> Unit = {}
+    private val onState: (String) -> Unit = {},
+    /**
+     * 控制连接断开时回调。
+     * 桌面端现在是「按下就落指、松开才抬指」，要是拖到一半那边崩了/被杀了，
+     * 手机上会留下一根永远按着的手指；这个回调就是用来收笔的。
+     */
+    private val onControlEnd: () -> Unit = {}
 ) {
 
     companion object {
@@ -121,7 +129,12 @@ class WebSocketServer(
     private fun handle(socket: Socket) {
         try {
             socket.tcpNoDelay = true
-            socket.sendBufferSize = 1 shl 20
+            // 发送缓冲别给太大。原来给了 1MB，按 8Mbps 算等于让内核替我们攒了 **1 秒**的
+            // 画面 —— 网络稍微慢一点，这些数据就排着队往外送，而我们在上层丢帧根本
+            // 丢不掉它们，表现就是「延迟越积越大，切个画面要等一两秒才跟上」。
+            // 128KB ≈ 十几帧的余量，够吸收突发、又不至于攒出可感知的延迟：
+            // 写满就阻塞发送线程，上层队列（长度 1）立刻把旧帧丢掉。
+            socket.sendBufferSize = 128 * 1024
             // 只卡握手阶段：客户端连上后必须在 5 秒内把 HTTP 请求发完，
             // 否则视为半开连接直接丢弃，免得线程被永久占住
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
@@ -167,7 +180,7 @@ class WebSocketServer(
 
     private fun serveVideo(socket: Socket, input: InputStream) {
         val peer = peerOf(socket)
-        val sink = WebSocketSink(socket)
+        val sink = WebSocketSink(socket, onOverflow = { onStarved() })
         sink.start()
         // 静止画面下编码器不出帧，这条连接会长时间没有字节。
         // 每 2 秒一个 ping 把「空闲」这件事消除掉，同时给桌面端一个存活信号。
@@ -201,14 +214,19 @@ class WebSocketServer(
         String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
 
     private fun serveControl(input: InputStream) {
-        while (running) {
-            val frame = readFrame(input) ?: break
-            when (frame.first) {
-                0x1, 0x2 -> onControl(frame.second)
-                0x8 -> break
-                0x9 -> { /* ping，忽略 */ }
-                else -> { }
+        try {
+            while (running) {
+                val frame = readFrame(input) ?: break
+                when (frame.first) {
+                    0x1, 0x2 -> onControl(frame.second)
+                    0x8 -> break
+                    0x9 -> { /* ping，忽略 */ }
+                    else -> { }
+                }
             }
+        } finally {
+            // 断线时把注入端还没抬起来的手指收掉，不然手机上会一直「按着」
+            runCatching { onControlEnd() }
         }
     }
 

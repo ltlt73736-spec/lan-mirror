@@ -87,7 +87,9 @@ class RawVideoServer(
 
                 runCatching {
                     socket.tcpNoDelay = true
-                    socket.sendBufferSize = 1 shl 20
+                    // 和 WebSocket 侧同理：内核发送缓冲给太大就成了「延迟黑洞」，
+                    // 上层丢帧丢不掉已经进了内核的数据。128KB 约十几帧，够用且不攒延迟。
+                    socket.sendBufferSize = 128 * 1024
                     val sink = RawSink(socket)
                     sink.start()
                     // register 内部会先补一份 config，再要 IDR：

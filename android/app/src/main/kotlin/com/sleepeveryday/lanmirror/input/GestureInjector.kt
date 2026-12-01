@@ -1,60 +1,39 @@
 package com.sleepeveryday.lanmirror.input
 
-import android.os.SystemClock
-import kotlin.math.hypot
-
 /**
- * 把鼠标的 DOWN / MOVE / UP 三个独立事件，合成一个完整的手势再提交。
+ * 鼠标的 DOWN / MOVE / UP → 手机上的连续触摸。
  *
- * 为什么不能 DOWN 时就注入：dispatchGesture 不是「按下」，是整个手势一次性提交。
- * 如果 DOWN 就发一个 tap，UP 再发一个 swipe，屏幕上会出现两次触摸。
+ * 老实现是「攒到 UP 才提交一个完整手势」：拖动、滚动全程没有任何反馈，
+ * 松手才「啪」地跳一下 —— 这就是操作延迟的主要来源。现在按下即落指、
+ * 移动即续笔（见 RemoteInputService 的 begin/moveTo/end），松手才抬指。
  *
- * 所以这里攒着：DOWN 记起点和时间，MOVE 只更新最后的点（不注入），UP 时根据
- * 「有没有移动」+「按了多久」决定发 tap / 长按 / swipe。
+ * 点击 / 长按 / 滑动不再由这里判断：手指是真的按在屏幕上，
+ * 交给系统按它自己的触摸判定去识别，长按菜单也会在按住时就出现。
  */
 class GestureInjector {
 
     private var down = false
-    private var startX = 0f
-    private var startY = 0f
-    private var downAt = 0L
-    private var moved = false
-
-    /** 小于这个像素距离都算点击，避免手抖变成微小滑动 */
-    private val moveThreshold = 12f
 
     fun onDown(x: Float, y: Float) {
         down = true
-        moved = false
-        startX = x
-        startY = y
-        downAt = SystemClock.uptimeMillis()
+        RemoteInputService.instance?.begin(x, y)
     }
 
     fun onMove(x: Float, y: Float) {
         if (!down) return
-        if (!moved) {
-            val d = hypot((x - startX).toDouble(), (y - startY).toDouble())
-            if (d > moveThreshold) moved = true
-        }
+        RemoteInputService.instance?.moveTo(x, y)
     }
 
     fun onUp(x: Float, y: Float) {
         if (!down) return
         down = false
-
-        val service = RemoteInputService.instance ?: return
-        val held = SystemClock.uptimeMillis() - downAt
-
-        when {
-            !moved && held < 220L -> service.tap(startX, startY, 60L)
-            !moved -> service.tap(startX, startY, held.coerceAtMost(1800L))
-            else -> service.swipe(startX, startY, x, y, held.coerceIn(60L, 300L))
-        }
+        RemoteInputService.instance?.end(x, y)
     }
 
+    /** 控制连接断了 / 服务要停：把还没抬起来的那根手指收掉 */
     fun reset() {
+        if (!down) return
         down = false
-        moved = false
+        RemoteInputService.instance?.cancel()
     }
 }

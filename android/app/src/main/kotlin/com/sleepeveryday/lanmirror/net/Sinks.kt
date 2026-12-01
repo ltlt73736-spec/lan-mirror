@@ -6,18 +6,37 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * 每个客户端一个独立发送线程 + 长度 3 的有界队列。
+ * 每个客户端一个独立发送线程 + 长度 **1** 的有界队列。
  *
  * 为什么不在广播线程里直接写 socket：只要有任何一个客户端网络卡住，写入会阻塞，
- * 编码循环就被拖死，所有人一起卡。队列满了就丢最旧的帧——宁可掉帧也不要累积延迟，
- * 最多糊到下一个 I 帧（1 秒内）恢复。
+ * 编码循环就被拖死，所有人一起卡。
+ *
+ * 为什么长度是 1 而不是 3：队列里每多压一帧，画面上就多落后一帧。
+ * 60fps 下 3 帧 = 50ms，看起来就是「手上的操作和画面差半拍」。
+ * 长度 1 的含义是「正写着一帧，手上最多再攒最新的一帧」，
+ * 网络稍微打嗝也不会把旧帧排成队一路放完 —— 宁可掉帧，不要延迟。
+ * 掉帧会破坏参考链，所以溢出时通过 onOverflow 立刻向编码器要一个 IDR，
+ * 通常一两帧之内画面就恢复了，不会花到下一秒。
  */
-abstract class QueuedSink(private val socket: Socket, private val tag: String) : FrameBroadcaster.Sink {
+abstract class QueuedSink(
+    private val socket: Socket,
+    private val tag: String,
+    /**
+     * 队列溢出（丢了一帧）时回调。
+     * 丢帧会打断 H.264 的参考链，客户端会一直花到下一个 IDR 为止 ——
+     * 而编码器每秒才出一个 IDR，最坏要花 1 秒。所以丢帧时调用方应该立刻要一个 IDR。
+     */
+    private val onOverflow: (() -> Unit)? = null
+) : FrameBroadcaster.Sink {
 
     @Volatile
     private var closed = false
 
-    private val queue = ArrayBlockingQueue<ByteArray>(3)
+    private val queue = ArrayBlockingQueue<ByteArray>(1)
+
+    /** 上一次因为溢出而要关键帧的时间，用来限流（别一秒钟喊几十次） */
+    @Volatile
+    private var lastOverflowAt = 0L
 
     /**
      * 发送线程和保活线程共用同一个 OutputStream。
@@ -66,6 +85,16 @@ abstract class QueuedSink(private val socket: Socket, private val tag: String) :
         if (!queue.offer(data)) {
             queue.poll()
             queue.offer(data)
+            // 丢了一帧：参考链断了，立刻要一个 IDR 把画面救回来。
+            // 限流 500ms —— 编码器出 IDR 也要几十毫秒，喊太频只会白烧 CPU。
+            val hook = onOverflow
+            if (hook != null) {
+                val now = System.currentTimeMillis()
+                if (now - lastOverflowAt > 500) {
+                    lastOverflowAt = now
+                    runCatching { hook.invoke() }
+                }
+            }
         }
     }
 
@@ -141,7 +170,10 @@ class RawSink(socket: Socket) : QueuedSink(socket, "raw") {
  * payload 里装的仍然是 [4B len][1B flag][AVCC]，和裸 TCP 完全一致，
  * 这样客户端解析逻辑可以复用。
  */
-class WebSocketSink(socket: Socket) : QueuedSink(socket, "ws") {
+class WebSocketSink(
+    socket: Socket,
+    onOverflow: (() -> Unit)? = null
+) : QueuedSink(socket, "ws", onOverflow) {
 
     override val supportsKeepalive: Boolean
         get() = true

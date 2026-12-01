@@ -1,14 +1,22 @@
-//! 窗口右上角的那一排小控件。
+//! 窗口上浮着的两组控件：
+//!   - 右上角一排小开关（钉住 / 最小化 / 关闭）
+//!   - 底部一条导航栏（返回 / 主页 / 最近任务）
 //!
 //! 本机装不上 SDL2_ttf（Homebrew 的 sandbox 在这个环境里跑不起来），
 //! 所以不画文字，图标全部用矩形和圆拼出来：
 //!   [图钉+拨动开关]  钉住 / 取消钉住
 //!   [—]             最小化（仅无边框时）
 //!   [×]             关闭（仅无边框时）
+//!   [◁] [○] [□]     返回 / 主页 / 最近任务
 //!
 //! 为什么只在无边框时画 —/×：带边框的窗口本来就有系统红绿灯，
 //! 再叠一层既重复又挡住手机画面；而无边框窗口没有红绿灯，
 //! 不给这两个按钮，用户想最小化或退出就只剩快捷键一条路。
+//!
+//! 为什么要那三个导航键：手机若是手势导航，画面里就没有可见的返回键，
+//! 用鼠标去模拟「侧滑返回 / 上滑回桌面」既别扭又容易误触成滑动；
+//! 直接发 GLOBAL_ACTION_* 一个点击到位。Cmd+N 可以整体收起这条栏，
+//! 免得挡住画面最底下那一行内容。
 
 use sdl2::pixels::Color;
 use sdl2::rect::{Point, Rect};
@@ -30,6 +38,10 @@ pub enum Hot {
     Pin,
     Min,
     Close,
+    // ---- 底部导航栏 ----
+    Back,
+    Home,
+    Recents,
 }
 
 /// 右上角控件栏的位置。从右往左排：关闭、最小化、钉住开关。
@@ -227,4 +239,93 @@ fn circle(canvas: &mut Canvas<Window>, cx: i32, cy: i32, r: i32, color: Color) {
         let dx = (((r * r - dy * dy) as f64).sqrt()) as i32;
         let _ = canvas.draw_line(Point::new(cx - dx, cy + dy), Point::new(cx + dx, cy + dy));
     }
+}
+
+// ===================== 底部导航栏 =====================
+
+pub const NAV_BTN_W: u32 = 56;
+pub const NAV_BTN_H: u32 = 34;
+const NAV_GAP: i32 = 8;
+/// 离窗口下沿的距离
+const NAV_MARGIN: i32 = 10;
+
+/// 底部居中的三颗导航键，顺序按 Android 传统：返回 / 主页 / 最近任务。
+pub struct Nav {
+    back: Rect,
+    home: Rect,
+    recents: Rect,
+}
+
+impl Nav {
+    pub fn new(canvas: &Canvas<Window>) -> Self {
+        let (w, h) = canvas.output_size().unwrap_or((480, 854));
+        let bw = NAV_BTN_W as i32;
+        let total = bw * 3 + NAV_GAP * 2;
+        // 窗口比三颗按钮还窄时贴左边，别让第一颗跑到窗口外
+        let left = ((w as i32 - total) / 2).max(MARGIN);
+        let top = (h as i32 - NAV_BTN_H as i32 - NAV_MARGIN).max(0);
+
+        Self {
+            back: Rect::new(left, top, NAV_BTN_W, NAV_BTN_H),
+            home: Rect::new(left + bw + NAV_GAP, top, NAV_BTN_W, NAV_BTN_H),
+            recents: Rect::new(left + (bw + NAV_GAP) * 2, top, NAV_BTN_W, NAV_BTN_H),
+        }
+    }
+
+    pub fn hot(&self, x: i32, y: i32) -> Hot {
+        if hit(self.back, x, y) {
+            Hot::Back
+        } else if hit(self.home, x, y) {
+            Hot::Home
+        } else if hit(self.recents, x, y) {
+            Hot::Recents
+        } else {
+            Hot::None
+        }
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas<Window>, hot: Hot) {
+        draw_back(canvas, self.back, hot == Hot::Back);
+        draw_home(canvas, self.home, hot == Hot::Home);
+        draw_recents(canvas, self.recents, hot == Hot::Recents);
+    }
+}
+
+/// ◁ 尖端朝左的实心三角，用逐行横线填（SDL 没有多边形接口）
+fn draw_back(canvas: &mut Canvas<Window>, rect: Rect, hover: bool) {
+    let _ = canvas.set_blend_mode(BlendMode::BLEND);
+    capsule(canvas, rect, plate(hover));
+    let cx = rect.x() + rect.width() as i32 / 2;
+    let cy = rect.y() + rect.height() as i32 / 2;
+    canvas.set_draw_color(icon(hover));
+    // 高 13 行（dy -6..=6），中间那行最长 11px，上下两端收到 2px
+    for dy in -6..=6i32 {
+        let rows = 11 - dy.abs() * 11 / 7;
+        let _ = canvas.fill_rect(Rect::new(cx - 4, cy + dy, rows as u32, 1));
+    }
+}
+
+/// ○ 实心圆
+fn draw_home(canvas: &mut Canvas<Window>, rect: Rect, hover: bool) {
+    let _ = canvas.set_blend_mode(BlendMode::BLEND);
+    capsule(canvas, rect, plate(hover));
+    let cx = rect.x() + rect.width() as i32 / 2;
+    let cy = rect.y() + rect.height() as i32 / 2;
+    circle(canvas, cx, cy, 6, icon(hover));
+}
+
+/// □ 空心方框（2px 线，13×13）
+fn draw_recents(canvas: &mut Canvas<Window>, rect: Rect, hover: bool) {
+    let _ = canvas.set_blend_mode(BlendMode::BLEND);
+    capsule(canvas, rect, plate(hover));
+    let cx = rect.x() + rect.width() as i32 / 2;
+    let cy = rect.y() + rect.height() as i32 / 2;
+    canvas.set_draw_color(icon(hover));
+    let s = 6i32;
+    let t = 2i32;
+    let side = (s * 2 + 1) as u32;
+    let _ = canvas.fill_rect(Rect::new(cx - s, cy - s, side, t as u32));
+    let _ = canvas.fill_rect(Rect::new(cx - s, cy + s - t + 1, side, t as u32));
+    let _ = canvas.fill_rect(Rect::new(cx - s, cy - s, t as u32, side));
+    let _ = canvas.fill_rect(Rect::new(cx + s - t + 1, cy - s, t as u32, side));
 }

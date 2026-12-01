@@ -82,16 +82,18 @@ class H264Encoder(
         val candidates = codecCandidates()
         val failures = StringBuilder()
 
-        // 第一轮：只用硬件编码器。参数按「低延迟 → 关低延迟 → 30fps」退，
-        // 但**不降到 3/4 分辨率**——宁可回来用软件编码器，也不拿清晰度换功耗。
+        // 第一轮：只试硬件编码器，四档参数全退。
+        // 硬件哪怕只肯接 3/4 分辨率，也比回到软件编码器跑全分辨率好——
+        // 软件编码 720x1600@60 是实打实吃满 CPU 的，功耗高、还经常顶不到 60fps，
+        // 顶不到的时候帧就在编码器里排队，表现就是「画面慢半拍」。
         for (name in candidates.hardware) {
-            for (a in attempts.take(3)) {
+            for (a in attempts) {
                 if (tryStart(name, a, failures)) return
             }
         }
 
-        // 第二轮：系统默认 + 软件编码器，四档全退。这就是改动之前的老路径，
-        // 硬件不可用（或这台机器的硬件编码器不吃这组分辨率）时行为完全不变。
+        // 第二轮：系统默认 + 软件编码器，也是四档全退。这就是改动之前的老路径，
+        // 硬件完全不可用时行为不变（总比起不来强）。
         for (name in candidates.fallback) {
             for (a in attempts) {
                 if (tryStart(name, a, failures)) return
@@ -142,6 +144,11 @@ class H264Encoder(
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                 )
             }
+            // 实时优先级：CPU 忙的时候先保编码线程，别让它排在后台任务后面等。
+            // 0 = 实时（越小越优先），部分编码器不认这个 key，吞掉即可。
+            runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            // 告诉编码器实际出帧速率（每帧的「期望耗时」），部分芯片据此压小内部缓冲
+            runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, a.fps) }
             if (a.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 runCatching { setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
             }

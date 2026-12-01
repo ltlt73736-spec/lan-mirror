@@ -33,7 +33,22 @@ impl Decoder {
     pub fn new() -> Result<Self> {
         let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::H264)
             .ok_or_else(|| anyhow!("找不到 H.264 解码器，检查 ffmpeg 是否装全"))?;
-        let ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+        let mut ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+
+        // ---- 低延迟两件事，缺一不可 ----
+        //
+        // 1) 关掉「帧级」多线程。FFmpeg 默认按 CPU 核数开帧级线程（thread_type=FRAME），
+        //    每个线程手里都要先攒住一帧、凑够流水线才往后传 —— 8 核就等于凭空多出
+        //    8 帧延迟，60fps 下 130ms 起步。这正是「画面慢半拍」的主要来源。
+        //    改用 slice 线程：同一帧内的多个 slice 并行，解完立刻交出，不排队。
+        //    （手机端编码器多是一帧一个 slice，等于单线程解码；720p 单核几毫秒就够。）
+        // 2) AV_CODEC_FLAG_LOW_DELAY：告诉解码器不要为了重排/VBV 预读而压着帧，
+        //    有帧立刻吐。
+        let mut threading = ffmpeg::codec::threading::Config::count(4);
+        threading.kind = ffmpeg::codec::threading::Type::Slice;
+        ctx.set_threading(threading);
+        ctx.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
+
         let inner = ctx
             .decoder()
             .video()

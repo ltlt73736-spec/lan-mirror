@@ -251,6 +251,11 @@ class MirrorService : Service() {
                 // 接入/断开的日志由 WebSocketServer 自己写：那边才知道对端 IP、
                 // 存活秒数和发出帧数，这几个数字正是判「谁先断」的证据
                 onClient = { encoder?.requestKeyFrame() },
+                // 网络跟不上、发送队列丢了一帧：参考链断了，立刻补一个 IDR。
+                // 不补的话客户端会一直花到编码器下一个每秒一次的 I 帧。
+                onStarved = { encoder?.requestKeyFrame() },
+                // 桌面端断开：把「按下还没抬起」的那根手指收掉
+                onControlEnd = { injector.reset() },
                 onState = { msg -> EventLog.log(this, msg) }
             )
         }
@@ -573,14 +578,19 @@ class MirrorService : Service() {
             }
 
             Protocol.TYPE_SCROLL -> {
+                if (c.a == 0) return
                 val cx = nx(c.x)
                 val cy = ny(c.y)
-                val span = physH * 0.22f
+                // 桌面端把 70ms 内的滚动合并成一条，格数放在 a 里（±1..±5）。
+                // 一格 = 屏幕高度的 18%，距离按格数放大；时长压到 120ms，
+                // 连续滚的时候才不会一串 swipe 排队——那正是滚动「拖泥带水」的来源。
+                val notches = kotlin.math.abs(c.a).coerceIn(1, 5)
+                val span = physH * 0.18f * notches
                 if (c.a > 0) {
                     // 向上滚 = 手指下滑
-                    svc?.swipe(cx, cy - span / 2, cx, cy + span / 2, 150L)
+                    svc?.swipe(cx, cy - span / 2, cx, cy + span / 2, 120L)
                 } else {
-                    svc?.swipe(cx, cy + span / 2, cx, cy - span / 2, 150L)
+                    svc?.swipe(cx, cy + span / 2, cx, cy - span / 2, 120L)
                 }
             }
 

@@ -11,8 +11,8 @@ android {
         applicationId = "com.sleepeveryday.lanmirror"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.2.2"
+        versionCode = 9
+        versionName = "0.2.3"
     }
 
     buildTypes {
