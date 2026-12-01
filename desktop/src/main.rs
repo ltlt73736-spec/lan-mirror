@@ -27,7 +27,7 @@ use sdl2::keyboard::{Keycode, Mod};
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
-use sdl2::render::{Canvas, Texture};
+use sdl2::render::{Canvas, ScaleMode, Texture};
 use sdl2::video::{Window, WindowPos};
 
 const INIT_W: u32 = 480;
@@ -469,7 +469,15 @@ fn main() -> Result<()> {
                     vid_w = frame.width;
                     vid_h = frame.height;
                     match creator.create_texture_streaming(PixelFormatEnum::IYUV, vid_w, vid_h) {
-                        Ok(t) => texture = Some(t),
+                        Ok(mut t) => {
+                            // SDL 的纹理缩放默认是「最近邻」：窗口比视频小的时候，
+                            // 它每 2 个像素里只取 1 个丢掉，细笔画和文字会断成一格一格。
+                            // 手机 720×1600 投到 347×734 的窗口是 2.18 倍缩小，
+                            // 最近邻下中文的横竖钩基本都会缺笔画，看着就是「画质差」。
+                            // 改成线性采样，缩小时做加权平均，文字边缘才连续。
+                            t.set_scale_mode(ScaleMode::Linear);
+                            texture = Some(t);
+                        }
                         Err(e) => {
                             eprintln!("建纹理失败 {vid_w}x{vid_h}: {e}");
                             vid_w = 0;
