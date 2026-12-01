@@ -17,6 +17,11 @@ local.properties
 *.iml
 .idea/
 
+# ---- 正式签名密钥，绝不进仓库 ----
+# 丢了就没法给已经装出去的版本做升级（只能换包名重来），务必单独备份
+android/keystore/
+android/keystore.properties
+
 # ---- 依赖 ----
 node_modules/
 

@@ -246,11 +246,16 @@ fn circle(canvas: &mut Canvas<Window>, cx: i32, cy: i32, r: i32, color: Color) {
 pub const NAV_BTN_W: u32 = 56;
 pub const NAV_BTN_H: u32 = 34;
 const NAV_GAP: i32 = 8;
-/// 离窗口下沿的距离
-const NAV_MARGIN: i32 = 10;
+/// 按钮上下的留白
+const NAV_PAD: i32 = 10;
+/// 导航条整体高度。视频区要按它扣掉这么多——条带占的是窗口底部，
+/// 不压在画面上，所以点手机界面最底下那行（微信的 tab、键盘最后一行）不会被挡。
+pub const NAV_BAR_H: u32 = NAV_BTN_H + (NAV_PAD as u32) * 2;
 
 /// 底部居中的三颗导航键，顺序按 Android 传统：返回 / 主页 / 最近任务。
 pub struct Nav {
+    /// 条带本身（整宽 × NAV_BAR_H），先铺不透明底色再画按钮
+    band: Rect,
     back: Rect,
     home: Rect,
     recents: Rect,
@@ -263,13 +268,24 @@ impl Nav {
         let total = bw * 3 + NAV_GAP * 2;
         // 窗口比三颗按钮还窄时贴左边，别让第一颗跑到窗口外
         let left = ((w as i32 - total) / 2).max(MARGIN);
-        let top = (h as i32 - NAV_BTN_H as i32 - NAV_MARGIN).max(0);
+
+        // 条带贴着窗口底边；窗口矮到放不下条带时就只剩条带
+        let band_top = (h as i32 - NAV_BAR_H as i32).max(0);
+        let band_h = NAV_BAR_H.min(h);
+        let top = band_top + ((band_h as i32 - NAV_BTN_H as i32) / 2).max(0);
 
         Self {
+            band: Rect::new(0, band_top, w, band_h),
             back: Rect::new(left, top, NAV_BTN_W, NAV_BTN_H),
             home: Rect::new(left + bw + NAV_GAP, top, NAV_BTN_W, NAV_BTN_H),
             recents: Rect::new(left + (bw + NAV_GAP) * 2, top, NAV_BTN_W, NAV_BTN_H),
         }
+    }
+
+    /// 这一下落在导航条上（含按钮之间的空白）。
+    /// 条带区域不属于视频，命中这里就不该翻译成手机上的触摸。
+    pub fn in_band(&self, x: i32, y: i32) -> bool {
+        hit(self.band, x, y)
     }
 
     pub fn hot(&self, x: i32, y: i32) -> Hot {
@@ -285,6 +301,15 @@ impl Nav {
     }
 
     pub fn draw(&self, canvas: &mut Canvas<Window>, hot: Hot) {
+        // 条带不透明、铺满整宽：它占的是视频之外的区域，不是压在画面上的浮层。
+        // 底色用窗口背景色，视觉上就是窗口底部多了一条操作区。
+        let _ = canvas.set_blend_mode(BlendMode::NONE);
+        canvas.set_draw_color(Color::RGB(10, 12, 16));
+        let _ = canvas.fill_rect(self.band);
+        // 顶端 1px 亮线，把「画面区 / 操作区」的边界交代清楚
+        canvas.set_draw_color(Color::RGB(36, 42, 54));
+        let _ = canvas.fill_rect(Rect::new(self.band.x(), self.band.y(), self.band.width(), 1));
+
         draw_back(canvas, self.back, hot == Hot::Back);
         draw_home(canvas, self.home, hot == Hot::Home);
         draw_recents(canvas, self.recents, hot == Hot::Recents);

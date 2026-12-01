@@ -353,8 +353,11 @@ fn main() -> Result<()> {
                     } else if mouse_btn == MouseButton::Left && !gui.is_empty() {
                         let (wx, wy) = canvas.window().position();
                         win_drag = Some((x, y, wx, wy));
+                    } else if nav_visible && ui::Nav::new(&canvas).in_band(x, y) {
+                        // 打在导航条上但没命中按钮（按钮之间的缝）：条带不属于画面，
+                        // 丢掉这一下，否则坐标会被 clamp 到画面底边，变成手机最底部的一次误触
                     } else {
-                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h).to_norm(x, y);
+                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h, nav_visible).to_norm(x, y);
                         last_mouse = (x, y);
                         match mouse_btn {
                             MouseButton::Left => {
@@ -379,7 +382,7 @@ fn main() -> Result<()> {
                         persist(&canvas, pinned, frameless);
                     } else if mouse_btn == MouseButton::Left && dragging {
                         dragging = false;
-                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h).to_norm(x, y);
+                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h, nav_visible).to_norm(x, y);
                         let _ = tx.send(protocol::button_event(false, 0, nx, ny));
                     }
                 }
@@ -393,7 +396,7 @@ fn main() -> Result<()> {
                             WindowPos::Positioned(wy0 + (y - my0)),
                         );
                     } else if dragging {
-                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h).to_norm(x, y);
+                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h, nav_visible).to_norm(x, y);
                         pending_move = Some((nx, ny));
                     }
                 }
@@ -414,7 +417,7 @@ fn main() -> Result<()> {
                     hot = ui::Hot::None;
                     if dragging {
                         dragging = false;
-                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h)
+                        let (nx, ny) = current_viewport(&canvas, vid_w, vid_h, nav_visible)
                             .to_norm(last_mouse.0, last_mouse.1);
                         let _ = tx.send(protocol::button_event(false, 0, nx, ny));
                     }
@@ -449,8 +452,13 @@ fn main() -> Result<()> {
             let dir = wheel_accum.clamp(-5, 5) as i8;
             wheel_accum = 0;
             last_wheel_at = Instant::now();
-            let (nx, ny) = current_viewport(&canvas, vid_w, vid_h).to_norm(last_mouse.0, last_mouse.1);
-            let _ = tx.send(protocol::scroll_event(dir, nx, ny));
+            // 光标停在导航条上时不发：条带不属于画面，发了也是一次贴到底的滑动
+            let on_nav = nav_visible && ui::Nav::new(&canvas).in_band(last_mouse.0, last_mouse.1);
+            if !on_nav {
+                let (nx, ny) = current_viewport(&canvas, vid_w, vid_h, nav_visible)
+                    .to_norm(last_mouse.0, last_mouse.1);
+                let _ = tx.send(protocol::scroll_event(dir, nx, ny));
+            }
         }
 
         // 取最新一帧
@@ -494,7 +502,11 @@ fn main() -> Result<()> {
         if !window_sized && vid_w > 0 && vid_h > 0 {
             window_sized = true;
             if let Ok((_, wh)) = canvas.output_size() {
-                let scale = wh as f32 / vid_h as f32;
+                // 画面只占条带以上的区域，宽度要按这块高度换算，
+                // 否则窗口会偏宽、画面两侧多出一截黑边
+                let inset = if nav_visible { ui::NAV_BAR_H } else { 0 };
+                let avail = wh.saturating_sub(inset).max(1);
+                let scale = avail as f32 / vid_h as f32;
                 let nw = (vid_w as f32 * scale).round() as u32;
                 if (200..=2400).contains(&nw) {
                     let _ = canvas.window_mut().set_size(nw, wh);
@@ -512,7 +524,7 @@ fn main() -> Result<()> {
             canvas.clear();
 
             if texture.is_some() && vid_w > 0 && vid_h > 0 {
-                let vp = current_viewport(&canvas, vid_w, vid_h);
+                let vp = current_viewport(&canvas, vid_w, vid_h, nav_visible);
                 if let Some(t) = &texture {
                     let _ = canvas.copy(t, None, Some(vp.to_rect()));
                 }
@@ -943,9 +955,17 @@ fn clamp_to_display(video: &sdl2::VideoSubsystem, x: i32, y: i32, w: u32, h: u32
 
 // ---------------------------------------------------------------- 渲染
 
-fn current_viewport(canvas: &Canvas<Window>, vid_w: u32, vid_h: u32) -> Viewport {
+/// nav_visible 时视频区要让开底部的导航条——条带是占位的，
+/// 不让开的话画面最下面一行会被盖住（微信 tab 栏那种）。
+fn current_viewport(
+    canvas: &Canvas<Window>,
+    vid_w: u32,
+    vid_h: u32,
+    nav_visible: bool,
+) -> Viewport {
     let (ww, wh) = canvas.output_size().unwrap_or((INIT_W, INIT_H));
-    Viewport::compute(ww, wh, vid_w, vid_h)
+    let inset = if nav_visible { ui::NAV_BAR_H } else { 0 };
+    Viewport::compute(ww, wh, vid_w, vid_h, inset)
 }
 
 /// 视频按比例居中显示，周围留黑边。鼠标坐标要按这个映射反推，
@@ -958,21 +978,23 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn compute(win_w: u32, win_h: u32, vid_w: u32, vid_h: u32) -> Self {
+    /// bottom_inset：窗口底部要留给别的控件的像素高度（导航条），视频只在剩余区域里居中
+    fn compute(win_w: u32, win_h: u32, vid_w: u32, vid_h: u32, bottom_inset: u32) -> Self {
+        let avail_h = win_h.saturating_sub(bottom_inset);
         if vid_w == 0 || vid_h == 0 {
             return Self {
                 dx: 0.0,
                 dy: 0.0,
                 dw: win_w as f32,
-                dh: win_h as f32,
+                dh: avail_h as f32,
             };
         }
-        let scale = (win_w as f32 / vid_w as f32).min(win_h as f32 / vid_h as f32);
+        let scale = (win_w as f32 / vid_w as f32).min(avail_h as f32 / vid_h as f32);
         let dw = vid_w as f32 * scale;
         let dh = vid_h as f32 * scale;
         Self {
             dx: (win_w as f32 - dw) / 2.0,
-            dy: (win_h as f32 - dh) / 2.0,
+            dy: (avail_h as f32 - dh) / 2.0,
             dw,
             dh,
         }
