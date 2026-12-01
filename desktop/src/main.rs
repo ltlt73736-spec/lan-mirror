@@ -130,6 +130,8 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let status: net::Status = Arc::new(Mutex::new("连接中…".to_string()));
     let cost: net::DecodeCost = Arc::new(AtomicU32::new(0));
+    // 卡顿归因：断流次数 / 最长断流 / 等 IDR 次数，标题上直接看
+    let link = Arc::new(net::LinkStats::default());
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     // 目标地址共享给两条线程，Cmd+I 换设备时改这里就够了
     let target = net::Target::new(host.clone());
@@ -140,6 +142,9 @@ fn main() -> Result<()> {
         stop.clone(),
         status.clone(),
         cost.clone(),
+        link.clone(),
+        // 视频线程也要能发东西：发现「帧在到但解不出」时向手机要一帧 IDR
+        tx.clone(),
     );
     let control_thread = net::spawn_control(target.clone(), rx, stop.clone());
 
@@ -570,6 +575,22 @@ fn main() -> Result<()> {
             } else {
                 String::new()
             };
+            // 卡顿归因标签：只在真的发生过才显示，平时不占位置。
+            // 「断流」= 帧根本没到（网络/手机不出帧）；
+            // 「等IDR」= 帧到了但解不出（丢帧后等关键帧），两种原因的修法完全不同。
+            let (stalls, max_gap, starves) = link.snapshot();
+            let link_tag = if stalls > 0 || starves > 0 {
+                let mut t = String::new();
+                if stalls > 0 {
+                    t.push_str(&format!(" · 断流{stalls}次/最长{max_gap}ms"));
+                }
+                if starves > 0 {
+                    t.push_str(&format!(" · 等IDR{starves}次"));
+                }
+                t
+            } else {
+                String::new()
+            };
             let title = if vid_w > 0 {
                 // 有画面时也要把「断流/重连」写出来：fps 归零时窗口还停在最后一帧，
                 // 不标出来根本分不清是程序卡死还是手机那边断了
@@ -577,7 +598,7 @@ fn main() -> Result<()> {
                     format!("lan-mirror · {vid_w}×{vid_h} · 无信号（{s}）{pin_tag} · {cur_host}")
                 } else {
                     format!(
-                        "lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{cost_tag}{pin_tag} · {cur_host}"
+                        "lan-mirror · {vid_w}×{vid_h} · {fps:.0} fps{cost_tag}{link_tag}{pin_tag} · {cur_host}"
                     )
                 }
             } else {

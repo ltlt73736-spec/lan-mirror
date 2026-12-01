@@ -26,6 +26,15 @@ object Protocol {
     const val TYPE_RECENTS = 0x08
     const val TYPE_CLIPBOARD = 0x09
 
+    /**
+     * 让编码器立刻产一个 IDR。
+     *
+     * 手机端每秒才出一个 I 帧，丢一个 P 帧就要等一秒才有画面。
+     * 桌面端发现「帧在到、但解不出东西」时发这条，把恢复压到两三帧。
+     * 老版本桌面端不会发这个 type，这里加了也不影响它们。
+     */
+    const val TYPE_IDR = 0x0A
+
     /** 帧头，裸 TCP 和 WebSocket 共用一套 */
     fun buildFrame(flag: Int, payload: ByteArray, off: Int = 0, len: Int = payload.size): ByteArray {
         val out = ByteArray(5 + len)
@@ -111,6 +120,7 @@ object Protocol {
                 Control(TYPE_KEY, 0, 0, kc, u8(5))
             } else null
             TYPE_BACK, TYPE_HOME, TYPE_RECENTS -> Control(u8(0), 0, 0, 0, 0)
+            TYPE_IDR -> Control(TYPE_IDR, 0, 0, 0, 0)
             TYPE_CLIPBOARD ->
                 if (buf.size > 1) Control(TYPE_CLIPBOARD, 0, 0, 0, 0, String(buf, 1, buf.size - 1, Charsets.UTF_8))
                 else null

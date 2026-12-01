@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -68,6 +69,8 @@ class MirrorService : Service() {
     private var wsServer: WebSocketServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var cpuLock: PowerManager.WakeLock? = null
+    /** 关掉 Wi-Fi 省电：投屏是单向上行，不锁的话无线会周期性睡下去，卡 1 秒左右 */
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val broadcaster = FrameBroadcaster()
     private val injector = GestureInjector()
@@ -507,7 +510,7 @@ class MirrorService : Service() {
     }
 
     /**
-     * 两把锁，都是为了「App 进后台不断线」：
+     * 三把锁，都是为了「App 进后台不断线」：
      *
      * - `wakeLock`（SCREEN_DIM_WAKE_LOCK）：让屏幕**不熄灭**。这是关键——
      *   Android 15 QPR1 起，设备锁屏会让系统直接停掉 MediaProjection；
@@ -515,6 +518,12 @@ class MirrorService : Service() {
      *   但系统仍在实现，是目前唯一不需要 adb/root 就能从后台保住屏幕的手段。
      *   代价：后台投屏期间手机屏幕一直是暗亮的（scrcpy 能熄屏是因为它有 shell 权限）。
      * - `cpuLock`（PARTIAL_WAKE_LOCK）：兜住 CPU，避免 Doze 把编码和网络线程挂起。
+     * - `wifiLock`（FULL_LOW_LATENCY / FULL_HIGH_PERF）：**关掉 Wi-Fi 省电**。
+     *
+     * 第三把为什么必须有：投屏是单向上行，手机往下几乎没流量，安卓会把无线
+     * 周期性放进省电状态。实测（Mac 到手机同网段 ping）会出现 700–1400ms 的
+     * 延迟尖峰和成片的丢包，而且**一个字节都没丢**——数据只是被缓冲到下一个唤醒窗口。
+     * CPU 锁管不到无线，屏幕锁也管不到，只有 WifiLock 能让驱动保持全功率。
      */
     @Suppress("DEPRECATION")
     private fun acquireWakeLock() {
@@ -541,9 +550,28 @@ class MirrorService : Service() {
                 cpuLock = wl
             }
         }
+        if (wifiLock == null) {
+            runCatching {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                // LOW_LATENCY（API 29+）比老的 HIGH_PERF 更彻底：它还会要求 AP 侧
+                // 给这条链路低延迟调度。29 以下退回 HIGH_PERF，同一件事的老接口。
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wl = wm.createWifiLock(mode, "lan-mirror:wifi")
+                wl.setReferenceCounted(false)
+                wl.acquire()
+                wifiLock = wl
+            }.onFailure {
+                EventLog.log(this, "Wi-Fi 高性能锁申请失败：${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
         EventLog.log(
             this,
-            "唤醒锁：屏幕=${wakeLock?.isHeld == true} CPU=${cpuLock?.isHeld == true}"
+            "唤醒锁：屏幕=${wakeLock?.isHeld == true} CPU=${cpuLock?.isHeld == true} " +
+                    "Wi-Fi=${wifiLock?.isHeld == true}"
         )
     }
 
@@ -552,6 +580,8 @@ class MirrorService : Service() {
         wakeLock = null
         runCatching { cpuLock?.release() }
         cpuLock = null
+        runCatching { wifiLock?.release() }
+        wifiLock = null
     }
 
     // ---------------------------------------------------------------- 控制
@@ -597,6 +627,8 @@ class MirrorService : Service() {
             Protocol.TYPE_BACK -> svc?.global(AccessibilityService.GLOBAL_ACTION_BACK)
             Protocol.TYPE_HOME -> svc?.global(AccessibilityService.GLOBAL_ACTION_HOME)
             Protocol.TYPE_RECENTS -> svc?.global(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            // 桌面端发现画面解不出来（丢了参考帧）时主动来要一帧关键帧
+            Protocol.TYPE_IDR -> encoder?.requestKeyFrame()
             else -> { }
         }
     }

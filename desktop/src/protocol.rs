@@ -14,6 +14,14 @@ pub const TYPE_SCROLL: u8 = 0x04;
 pub const TYPE_BACK: u8 = 0x06;
 pub const TYPE_HOME: u8 = 0x07;
 pub const TYPE_RECENTS: u8 = 0x08;
+/// 让手机立刻产一个 IDR。
+///
+/// 手机端每秒才出一个 I 帧，一旦丢了一个 P 帧，解码器要等到下一个 IDR 才有画面，
+/// 表现就是「卡住将近一秒」。桌面端发现「帧在到、但解不出东西」时发这一条，
+/// 把恢复时间从最多 1 秒压到两三帧。
+///
+/// 老版本 APK 不认识这个 type，`parseControl` 会返回 null 直接忽略，不会出错。
+pub const TYPE_IDR: u8 = 0x0A;
 
 pub struct Frame<'a> {
     pub flag: u8,
@@ -87,4 +95,9 @@ pub fn scroll_event(dir: i8, x: u16, y: u16) -> Vec<u8> {
 
 pub fn simple_event(t: u8) -> Vec<u8> {
     vec![t]
+}
+
+/// 请求一帧 IDR（关键帧）。无参数。
+pub fn idr_event() -> Vec<u8> {
+    simple_event(TYPE_IDR)
 }

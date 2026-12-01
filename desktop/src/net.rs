@@ -9,7 +9,7 @@
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +29,39 @@ pub type Status = Arc<Mutex<String>>;
 /// 「延迟是客户端解不动，还是手机/网络那边的事」——这个数字很小（个位数 ms），
 /// 说明画面慢半拍不是解码造成的，别在客户端瞎折腾。
 pub type DecodeCost = Arc<AtomicU32>;
+
+/// 链路体检。
+///
+/// 只靠「当前 fps」看不出卡在哪一段：网络断流、丢帧后等 IDR、编码器停了，
+/// 三种情况在标题上都只是「帧率变低」。这里把两类事件分开计数：
+///
+/// - `stalls`：**帧流断了**（连续出帧中突然 300ms 没有新帧）→ 网络或手机不再产帧
+/// - `starves`：**帧还在到、但解不出画面**（丢帧破坏了参考链，在等下一个 IDR）
+///
+/// 两者都小、帧率却上不去，才轮到怀疑编码器或 CPU。
+#[derive(Default)]
+pub struct LinkStats {
+    pub stalls: AtomicU32,
+    pub max_gap_ms: AtomicU32,
+    pub starves: AtomicU32,
+}
+
+impl LinkStats {
+    fn reset(&self) {
+        self.stalls.store(0, Ordering::Relaxed);
+        self.max_gap_ms.store(0, Ordering::Relaxed);
+        self.starves.store(0, Ordering::Relaxed);
+    }
+
+    /// (断流次数, 最长断流毫秒, 等 IDR 次数)
+    pub fn snapshot(&self) -> (u32, u32, u32) {
+        (
+            self.stalls.load(Ordering::Relaxed),
+            self.max_gap_ms.load(Ordering::Relaxed),
+            self.starves.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// 手机端端口（视频和控制都挂在 27184 上，用路径区分）
 const PORT: u16 = 27184;
@@ -171,6 +204,8 @@ pub fn spawn_video(
     stop: Arc<AtomicBool>,
     status: Status,
     cost: DecodeCost,
+    link: Arc<LinkStats>,
+    ctrl: Sender<Vec<u8>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut last_msg = String::new();
@@ -182,7 +217,9 @@ pub fn spawn_video(
                 thread::sleep(Duration::from_millis(300));
                 continue;
             }
-            if let Err(e) = video_session(&host, gen, &target, &latest, &stop, &status, &cost) {
+            if let Err(e) = video_session(
+                &host, gen, &target, &latest, &stop, &status, &cost, &link, &ctrl,
+            ) {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -219,6 +256,8 @@ fn video_session(
     stop: &Arc<AtomicBool>,
     status: &Status,
     cost: &DecodeCost,
+    link: &LinkStats,
+    ctrl: &Sender<Vec<u8>>,
 ) -> Result<()> {
     let url = video_url(host);
     // 连接和握手都带超时；收发阶段用 300ms 读超时，好让 stop 标志及时生效。
@@ -230,6 +269,18 @@ fn video_session(
     let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut announced = false;
     let mut last_rx = Instant::now();
+
+    // ---- 卡顿归因用的状态 ----
+    link.reset();
+    let mut last_frame_at = Instant::now();
+    // 连续快速出帧的计数：静止画面本来就不出帧，不能算「断流」。
+    // 只有「刚才还在连续出帧」时出现的空档才是真的卡。
+    let mut fast_streak = 0u32;
+    let mut last_output_at = Instant::now();
+    let mut seen_output = false;
+    let mut starving = false;
+    let mut last_idr_req =
+        Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
 
     set_status(status, "已连接，等待画面…");
 
@@ -253,6 +304,24 @@ fn video_session(
         match ws.read() {
             Ok(Message::Binary(data)) => {
                 last_rx = Instant::now();
+                // 帧间隔：只在「刚才还在连续出帧」时判定断流。静止画面本来就不产帧，
+                // 把它算成卡顿会让计数毫无意义。
+                let gap = last_rx.saturating_duration_since(last_frame_at);
+                if fast_streak >= 5
+                    && gap >= Duration::from_millis(300)
+                    && gap <= Duration::from_secs(3)
+                {
+                    link.stalls.fetch_add(1, Ordering::Relaxed);
+                    link.max_gap_ms
+                        .fetch_max(gap.as_millis() as u32, Ordering::Relaxed);
+                }
+                fast_streak = if gap < Duration::from_millis(80) {
+                    fast_streak.saturating_add(1)
+                } else {
+                    1
+                };
+                last_frame_at = last_rx;
+
                 buf.clear();
                 buf.extend_from_slice(&data);
 
@@ -284,8 +353,24 @@ fn video_session(
 
                 // 一次 push 可能出多帧，只保留最后一张，中间的直接丢
                 if let Some(last) = decoded.pop() {
+                    last_output_at = Instant::now();
+                    seen_output = true;
+                    starving = false;
                     if let Ok(mut slot) = latest.lock() {
                         *slot = Some(last);
+                    }
+                } else if seen_output
+                    && !starving
+                    && last_output_at.elapsed() >= Duration::from_millis(250)
+                {
+                    // 帧一直在到、却 250ms 解不出画面：参考链断了，在等下一个 IDR。
+                    // 手机端每秒才出一个 I 帧，干等最坏就是整整一秒的静止画面。
+                    // 主动要一帧，把恢复时间压到两三帧。
+                    starving = true;
+                    link.starves.fetch_add(1, Ordering::Relaxed);
+                    if last_idr_req.elapsed() >= Duration::from_millis(400) {
+                        last_idr_req = Instant::now();
+                        let _ = ctrl.send(protocol::idr_event());
                     }
                 }
             }
